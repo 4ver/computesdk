@@ -6,7 +6,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inis } from '../index';
-import { buildScript, IMPORT_WAIT } from '../internal';
+import { buildScript, IMPORT_WAIT, retryablePoll } from '../internal';
 
 interface Call { method: string; path: string; body?: Record<string, unknown> & { command?: string[]; name?: string; timeout_ms?: number }; rawBody: Buffer; auth?: string; idempotencyKey?: string }
 
@@ -916,6 +916,14 @@ describe('template import', () => {
     responder = (c) => (c.method === 'GET' && c.path === '/v1/templates' ? { status: 200, raw: '{not json', contentType: 'application/json' } : inner(c));
     await expect(provider().template.create({ name: 'img', image: 'node:22' })).rejects.toThrow(SyntaxError);
     expect(lists()).toBe(1);
+  });
+
+  it('treats Node and Bun network errors as retryable, and nothing else', () => {
+    const coded = (code: string, ctor: ErrorConstructor = Error) => Object.assign(new ctor('x'), { code });
+    for (const code of ['ConnectionRefused', 'ECONNRESET', 'ETIMEDOUT', 'FailedToOpenSocket']) expect(retryablePoll(coded(code))).toBe(true);
+    expect(retryablePoll(Object.assign(new TypeError('fetch failed'), { cause: coded('UND_ERR_SOCKET') }))).toBe(true);
+    expect(retryablePoll(new TypeError("Cannot read properties of undefined (reading 'x')"))).toBe(false);
+    expect(retryablePoll(coded('ERR_INVALID_ARG_TYPE', TypeError))).toBe(false);
   });
 
   it('throws the build error of a failed import', async () => {

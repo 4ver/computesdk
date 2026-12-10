@@ -572,8 +572,17 @@ export function retryablePoll(error: unknown): boolean {
     return (error as { retryable?: unknown }).retryable === true || status === 429 || (status !== undefined && status >= 500);
   }
   if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code ?? ((error as { cause?: unknown }).cause as { code?: unknown } | undefined)?.code;
+  if (typeof code === 'string' && NETWORK_ERROR_CODES.has(code)) return true;
   return error.name === 'AbortError' || error.name === 'TimeoutError' || (error instanceof TypeError && /fetch failed/i.test(error.message));
 }
+
+/** Network error codes from Node (and undici, on `cause`) and Bun (on the error itself). */
+const NETWORK_ERROR_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH', 'ENOTFOUND', 'EAI_AGAIN',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+  'ConnectionRefused', 'ConnectionClosed', 'ConnectionReset', 'FailedToOpenSocket', 'Timeout',
+]);
 
 /** A clearer error for the answers an image import can get. */
 export function importError(name: string, error: unknown): Error {
