@@ -360,7 +360,12 @@ async function putStream(client: Client, sessionId: string, path: string, bytes:
  * PUT /v1/sessions/{id}/files/stream: raw bytes, with no 8 MiB body cap.
  * A large file goes up as parallel parts, joined in the session.
  */
-export async function writeFileStream(client: Client, sessionId: string, path: string, content: string): Promise<void> {
+/** A file API or shell error that root could get past (a root-owned file from a runAsRoot command). */
+export function permissionDenied(error: unknown): boolean {
+  return /permission denied|EACCES|EPERM|operation not permitted/i.test(message(error));
+}
+
+export async function writeFileStream(client: Client, sessionId: string, path: string, content: string, asRoot = false): Promise<void> {
   const bytes = Buffer.from(content, 'utf8');
   if (bytes.length < PARALLEL_MIN_BYTES) return putStream(client, sessionId, path, bytes);
   const partBytes = Math.ceil(bytes.length / PARALLEL_PARTS);
@@ -375,8 +380,16 @@ export async function writeFileStream(client: Client, sessionId: string, path: s
     await sessionScript(client, sessionId, `rm -f -- ${parts}`).catch(() => {});
     throw failed.reason;
   }
+  // A failed join keeps the parts, so the root retry below can still use them.
+  const join = `cat -- "$@" > "$0" && rm -f -- "$@"`;
   try {
-    await sessionScript(client, sessionId, `cat -- ${parts} > ${quote(path)}; rc=$?; rm -f -- ${parts}; exit $rc`);
+    try {
+      await sessionScript(client, sessionId, `cat -- ${parts} > ${quote(path)} && rm -f -- ${parts}`);
+    } catch (error) {
+      // A target that a runAsRoot command left root-owned: join it as root.
+      if (!asRoot || !permissionDenied(error)) throw error;
+      await sessionScript(client, sessionId, `sudo -n sh -c ${quote(join)} ${quote(path)} ${parts}`);
+    }
   } catch (error) {
     await sessionScript(client, sessionId, `rm -f -- ${parts}`).catch(() => {});
     throw error;

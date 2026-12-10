@@ -17,4 +17,17 @@ describe.skipIf(!process.env.INIS_API_KEY)('inis runAsRoot (live)', () => {
       await sandbox.destroy();
     }
   }, 120_000);
+
+  it('writes a large file over one a root command left root-owned', async () => {
+    const sandbox = await inis({ runAsRoot: true }).sandbox.create();
+    try {
+      expect((await sandbox.runCommand('echo old > /workspace/owned.txt && stat -c %U /workspace/owned.txt')).stdout).toBe('root\n');
+      const content = 'x'.repeat(33 * 1024 * 1024);
+      await sandbox.filesystem.writeFile('owned.txt', content);
+      expect((await sandbox.filesystem.readFile('owned.txt')) === content).toBe(true);
+      expect((await sandbox.runCommand('ls -A /workspace | grep -c csdk || true')).stdout).toBe('0\n');
+    } finally {
+      await sandbox.destroy();
+    }
+  }, 180_000);
 });

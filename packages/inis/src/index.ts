@@ -35,6 +35,7 @@ import {
   JSON_WRITE_LIMIT_BYTES,
   message,
   notServedByFileApi,
+  permissionDenied,
   readFileStream,
   resolvePath,
   writeFileStream,
@@ -227,6 +228,14 @@ async function streamCommand(instance: InisInstance, command: string, options: R
 }
 
 type Run = (instance: InisInstance, command: string, options?: RunCommandOptions) => Promise<CommandResult>;
+
+/**
+ * Whether the shell should take a file call the API failed: a path the API
+ * does not serve, or, with runAsRoot, a permission error the root shell gets past.
+ */
+function shellCanServe(instance: InisInstance, error: unknown): boolean {
+  return notServedByFileApi(error) || (instance.runAsRoot === true && permissionDenied(error));
+}
 
 function shellFs(instance: InisInstance, run: Run): ShellFileSystem {
   return new ShellFileSystem((c, o) => run(instance, c, o));
@@ -479,7 +488,7 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
           try {
             return await readFileStream(instance.client, instance.session.sessionId, path);
           } catch (error) {
-            if (notServedByFileApi(error)) return shell();
+            if (shellCanServe(instance, error)) return shell();
             if (statusOf(error) === 404) throw new Error(`File not found: ${path} (${message(error)})`);
             fail(`Failed to read ${path}`, error);
           }
@@ -495,10 +504,10 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
             if (Buffer.byteLength(content) * 6 + Buffer.byteLength(path) + 64 <= JSON_WRITE_LIMIT_BYTES) {
               await instance.session.writeFile(path, content);
             } else {
-              await writeFileStream(instance.client, instance.session.sessionId, path, content);
+              await writeFileStream(instance.client, instance.session.sessionId, path, content, instance.runAsRoot);
             }
           } catch (error) {
-            if (notServedByFileApi(error)) return shell();
+            if (shellCanServe(instance, error)) return shell();
             fail(`Failed to write ${path}`, error);
           }
         },
@@ -509,7 +518,7 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
           try {
             await instance.session.mkdir(path);
           } catch (error) {
-            if (notServedByFileApi(error)) return shell();
+            if (shellCanServe(instance, error)) return shell();
             fail(`Failed to create ${path}`, error);
           }
         },
@@ -527,7 +536,7 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
             await instance.session.remove(path, { recursive: true });
           } catch (error) {
             if (statusOf(error) === 404) return;
-            if (notServedByFileApi(error)) return shell();
+            if (shellCanServe(instance, error)) return shell();
             fail(`Failed to remove ${path}`, error);
           }
         },

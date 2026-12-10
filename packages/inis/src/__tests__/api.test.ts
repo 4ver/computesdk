@@ -451,9 +451,11 @@ describe('filesystem', () => {
   let refuse: Map<string, Reply>;
   let streamSha: string | undefined;
   let splitFails: boolean;
+  let joinDenied: boolean;
 
   beforeEach(() => {
     splitFails = false;
+    joinDenied = false;
     store = new Map();
     refuse = new Map();
     streamSha = undefined;
@@ -463,7 +465,20 @@ describe('filesystem', () => {
         const script = String(c.body!.command![2]);
         const args = (text: string) => [...text.matchAll(/'([^']*)'/g)].map((m) => m[1]);
         // Large transfers: joining uploaded parts, splitting a file to read, removing parts.
-        const join = /^cat -- (.*) > ('[^']*'); rc=/.exec(script);
+        if (joinDenied && script.startsWith('cat -- ')) {
+          // As bash would: a script that removes the parts unconditionally does so even when cat fails.
+          const unconditional = /^cat -- (.*) > '[^']*'; rc=\$\?; rm/.exec(script);
+          if (unconditional) for (const q of args(unconditional[1])) store.delete(q);
+          return { status: 200, body: { stdout: '', stderr: 'bash: /workspace/big.txt: Permission denied', exit_code: 1 } };
+        }
+        const rootJoin = /^sudo -n sh -c '[^']*' (.*)$/.exec(script);
+        if (rootJoin) {
+          const [target, ...names] = args(rootJoin[1]);
+          store.set(target, Buffer.concat(names.map((q) => store.get(q)!)));
+          for (const q of names) store.delete(q);
+          return { status: 200, body: { stdout: '', stderr: '', exit_code: 0 } };
+        }
+        const join = /^cat -- (.*) > ('[^']*') && rm -f -- /.exec(script);
         if (join) {
           store.set(args(join[2])[0], Buffer.concat(args(join[1]).map((q) => store.get(q)!)));
           for (const q of args(join[1])) store.delete(q);
@@ -625,6 +640,25 @@ describe('filesystem', () => {
     await new Promise((resolve) => setTimeout(resolve, 400));
     expect(execs().at(-1)!.body!.command![2]).toMatch(/^rm -f -- /);
     expect(store.size).toBe(0);
+  });
+
+  it('with runAsRoot, joins the parts as root over a root-owned file', async () => {
+    joinDenied = true;
+    const content = large();
+    await expect((await provider().sandbox.create()).filesystem.writeFile('big.txt', content)).rejects.toThrow(/Permission denied/);
+    const sb = await provider({ runAsRoot: true }).sandbox.create();
+    await sb.filesystem.writeFile('big.txt', content);
+    expect(execs().at(-1)!.body!.command![2]).toMatch(/^sudo -n sh -c /);
+    expect(store.get('/workspace/big.txt')!.equals(Buffer.from(content))).toBe(true);
+    expect([...store.keys()]).toEqual(['/workspace/big.txt']);
+  });
+
+  it('with runAsRoot, takes a permission error from the file API to the root shell', async () => {
+    refuse.set('/workspace/root.txt', { status: 400, body: { error: 'open /workspace/root.txt: permission denied', code: 'bad_request' } });
+    await expect((await provider().sandbox.create()).filesystem.readFile('/workspace/root.txt')).rejects.toThrow(/permission denied/);
+    const sb = await provider({ runAsRoot: true }).sandbox.create();
+    expect(await sb.filesystem.readFile('/workspace/root.txt')).toBe('from shell');
+    expect(execs().at(-1)!.body!.command![2]).toMatch(/^sudo -n /);
   });
 
   it('reads a large file in parallel parts, leaving no parts behind', async () => {
