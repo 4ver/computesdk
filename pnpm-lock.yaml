@@ -1883,8 +1883,8 @@ importers:
         specifier: workspace:*
         version: link:../provider
       '@inis-run/sdk':
-        specifier: ^0.8.0
-        version: 0.8.0(bufferutil@4.1.0)(utf-8-validate@6.0.6)
+        specifier: ^0.8.1
+        version: 0.8.1(bufferutil@4.1.0)(utf-8-validate@6.0.6)
       computesdk:
         specifier: workspace:*
         version: link:../computesdk
@@ -5683,8 +5683,8 @@ packages:
     resolution: {integrity: sha512-i/aS6iap3GVMZ2bs/7yV301JdwB7FuM0eK9eNQcqSBH5GTYvBLG06WvB4ABteQTAeglCT1E09KAr4ep41d28Ww==}
     engines: {node: '>=20'}
 
-  '@inis-run/sdk@0.8.0':
-    resolution: {integrity: sha512-sZFEqhyHG8qRn3n3cENJkzSzoMZQcgkLFMKUbvJmaovYxSyICpH9fvJratU4LRUQGCdMFTB4fTaOvm6NYmjuKQ==}
+  '@inis-run/sdk@0.8.1':
+    resolution: {integrity: sha512-cE1I4JantQEgCvMh+wr2DK8bjUnT2zYoB1vPb14EFvYknx4XCRnVhB1qo1NiCwKkDYiuhlu1adn4fG6bEdg12g==}
     engines: {node: '>=18'}
 
   '@inkjs/ui@2.0.0':
@@ -13262,7 +13262,7 @@ snapshots:
 
   '@infercrane/brezel@0.1.1': {}
 
-  '@inis-run/sdk@0.8.0(bufferutil@4.1.0)(utf-8-validate@6.0.6)':
+  '@inis-run/sdk@0.8.1(bufferutil@4.1.0)(utf-8-validate@6.0.6)':
     dependencies:
       ws: 8.23.1(bufferutil@4.1.0)(utf-8-validate@6.0.6)
     transitivePeerDependencies:

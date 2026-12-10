@@ -70,6 +70,17 @@ describe('create', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('waits for a creating session with a long-poll, not a fixed sleep (@inis-run/sdk 0.8.1)', async () => {
+    responder = (c) => {
+      if (c.method === 'POST' && c.path === '/v1/sessions') return { status: 200, body: { ...live, state: 'creating' } };
+      return { status: 200, body: live };
+    };
+    const started = Date.now();
+    await provider().sandbox.create();
+    expect(calls[1]).toMatchObject({ method: 'GET', path: '/v1/sessions/s_1?wait_ms=2000' });
+    expect(Date.now() - started).toBeLessThan(250);
+  });
+
   it('maps template, env, metadata, lifetime and name prefix', async () => {
     sessionThenExec();
     await provider({ namePrefix: 'bench-' }).sandbox.create({
