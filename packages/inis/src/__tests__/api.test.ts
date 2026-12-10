@@ -462,10 +462,15 @@ describe('filesystem', () => {
   let splitFails: boolean;
   /** Paths (files and directories) owned by root, as a runAsRoot command would leave them. */
   let rootOwned: Set<string>;
+  /** Symlinks (path to destination) and file modes in the fake session. */
+  let symlinks: Map<string, string>;
+  let modes: Map<string, string>;
 
   beforeEach(() => {
     splitFails = false;
     rootOwned = new Set();
+    symlinks = new Map();
+    modes = new Map();
     store = new Map();
     refuse = new Map();
     streamSha = undefined;
@@ -484,15 +489,25 @@ describe('filesystem', () => {
         // The sandbox user cannot create or truncate files in a root-owned directory, nor write a root-owned file; it can rename over one.
         const canCreate = (file: string) => asRoot || !rootOwned.has(file.slice(0, file.lastIndexOf('/')));
         const canWrite = (file: string) => canCreate(file) && (asRoot || !rootOwned.has(file));
-        const join = /^cat -- (.*) > ('[^']*') && mv -f -- ('[^']*') ('[^']*') && rm -f -- (.*)$/.exec(inner);
-        if (join) {
-          const [tmp] = args(join[2]);
-          const [target] = args(join[4]);
+        // realpath -m: follow symlinks to the file they name.
+        const realpath = (file: string) => { let f = file; while (symlinks.has(f)) f = symlinks.get(f)!; return f; };
+        const resolved = /^t=\$\(realpath -m -- ('[^']*')\) && j="\$\(dirname -- "\$t"\)\/([^"]*)"(.*)$/s.exec(inner);
+        const join = resolved && /^ && cat -- (.*) > "\$j" && \{ chmod --reference="\$t" "\$j" 2>\/dev\/null; mv -f -- "\$j" "\$t"; \} && rm -f -- (.*)$/.exec(resolved[3]);
+        if (resolved && join) {
+          const target = realpath(args(resolved[1])[0]);
+          const tmp = `${target.slice(0, target.lastIndexOf('/'))}/${resolved[2]}`;
           if (!canWrite(tmp)) return denied(tmp);
           if (!canCreate(target)) return denied(target);
           store.set(target, Buffer.concat(args(join[1]).map((q) => store.get(q)!)));
+          // The temp file was created 644, then took the target's mode.
+          modes.set(target, modes.get(target) ?? '644');
           rootOwned.delete(target);
-          for (const q of args(join[5])) store.delete(q);
+          for (const q of args(join[2])) store.delete(q);
+          return ok;
+        }
+        const cleanupScript = resolved && /^; rm -f -- (.*) "\$j"$/.exec(resolved[3]);
+        if (resolved && cleanupScript) {
+          for (const q of args(cleanupScript[1])) store.delete(q);
           return ok;
         }
         const directJoin = /^cat -- (.*) > ('[^']*') && rm -f -- (.*)$/.exec(inner);
@@ -667,9 +682,28 @@ describe('filesystem', () => {
     const content = large();
     const sb = await provider().sandbox.create();
     await sb.filesystem.writeFile('big.txt', content);
-    expect(execs().at(-1)!.body!.command![2]).toMatch(/^cat -- .* > '\/workspace\/\.csdk-[^']*joined' && mv -f -- /);
+    expect(execs().at(-1)!.body!.command![2]).toMatch(/^t=\$\(realpath -m -- '\/workspace\/big\.txt'\) && j="\$\(dirname -- "\$t"\)\/\.csdk-[^"]*joined" && cat -- .* > "\$j" && .*mv -f -- "\$j" "\$t"/);
     expect(store.get('/workspace/big.txt')!.equals(Buffer.from(content))).toBe(true);
     expect([...store.keys()]).toEqual(['/workspace/big.txt']);
+  });
+
+  it('keeps the mode of the file a large write replaces', async () => {
+    store.set('/workspace/run.sh', Buffer.from('old'));
+    modes.set('/workspace/run.sh', '755');
+    const sb = await provider().sandbox.create();
+    await sb.filesystem.writeFile('run.sh', large());
+    expect(execs().at(-1)!.body!.command![2]).toContain('chmod --reference="$t" "$j"');
+    expect(modes.get('/workspace/run.sh')).toBe('755');
+  });
+
+  it('writes a large file through a symlink to its destination', async () => {
+    symlinks.set('/workspace/link.txt', '/workspace/data/real.txt');
+    const content = large();
+    const sb = await provider().sandbox.create();
+    await sb.filesystem.writeFile('link.txt', content);
+    expect(symlinks.get('/workspace/link.txt')).toBe('/workspace/data/real.txt');
+    expect(store.has('/workspace/link.txt')).toBe(false);
+    expect(store.get('/workspace/data/real.txt')!.equals(Buffer.from(content))).toBe(true);
   });
 
   it('joins as root in a root-owned directory only with runAsRoot, and cleans up otherwise', async () => {

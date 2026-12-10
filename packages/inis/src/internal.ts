@@ -389,9 +389,11 @@ export async function writeFileStream(client: Client, sessionId: string, path: s
   }
   // Join into a temp file beside the target, then rename it over the target:
   // the rename works on a root-owned target in a sandbox-owned directory, and
-  // the target never holds a partial file. A failed join keeps the parts.
-  const joined = quote(`${prefix}joined`);
-  const script = `cat -- ${parts} > ${joined} && mv -f -- ${joined} ${quote(path)} && rm -f -- ${parts}`;
+  // the target never holds a partial file. A symlink is resolved first, so
+  // its destination is written, and the temp file takes the target's mode.
+  // A failed join keeps the parts.
+  const resolve = `t=$(realpath -m -- ${quote(path)}) && j="$(dirname -- "$t")/${posix.basename(prefix)}joined"`;
+  const script = `${resolve} && cat -- ${parts} > "$j" && { chmod --reference="$t" "$j" 2>/dev/null; mv -f -- "$j" "$t"; } && rm -f -- ${parts}`;
   try {
     try {
       await sessionScript(client, sessionId, script);
@@ -401,7 +403,7 @@ export async function writeFileStream(client: Client, sessionId: string, path: s
       await sessionScript(client, sessionId, `sudo -n sh -c ${quote(script)}`);
     }
   } catch (error) {
-    const cleanup = `rm -f -- ${parts} ${joined}`;
+    const cleanup = `${resolve}; rm -f -- ${parts} "$j"`;
     await sessionScript(client, sessionId, asRoot ? `sudo -n sh -c ${quote(cleanup)}` : cleanup).catch(() => {});
     throw error;
   }

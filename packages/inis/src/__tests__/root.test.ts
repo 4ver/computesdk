@@ -30,4 +30,18 @@ describe.skipIf(!process.env.INIS_API_KEY)('inis runAsRoot (live)', () => {
       await sandbox.destroy();
     }
   }, 180_000);
+
+  it('keeps the mode of a replaced file and writes through a symlink', async () => {
+    const sandbox = await inis({}).sandbox.create();
+    try {
+      await sandbox.runCommand('echo old > /workspace/run.sh && chmod 750 /workspace/run.sh && mkdir -p /workspace/data && echo old > /workspace/data/real.txt && ln -s data/real.txt /workspace/link.txt');
+      const content = 'y'.repeat(33 * 1024 * 1024);
+      await sandbox.filesystem.writeFile('run.sh', content);
+      await sandbox.filesystem.writeFile('link.txt', content);
+      const r = await sandbox.runCommand('stat -c %a /workspace/run.sh; test -L /workspace/link.txt && echo link; stat -c %s /workspace/data/real.txt; ls -A /workspace /workspace/data | grep -c csdk || true');
+      expect(r.stdout).toBe(`750\nlink\n${content.length}\n0\n`);
+    } finally {
+      await sandbox.destroy();
+    }
+  }, 180_000);
 });
