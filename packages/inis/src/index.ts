@@ -47,6 +47,7 @@ import {
   volumePlanOf,
   waitForImport,
   waitUntilReady,
+  withCause,
 } from './internal';
 import type { InisConfig } from './internal';
 
@@ -130,7 +131,7 @@ const GIB = 1024 * 1024 * 1024;
  * error carries `volumeHeld` and core does not retry it.
  */
 async function volumeError(client: Client, volumeId: string, error: unknown): Promise<Error> {
-  const out = new Error(`Failed to create inis.run session: ${message(error)}`) as Error & { volumeHeld?: boolean };
+  const out: Error & { volumeHeld?: boolean } = withCause(`Failed to create inis.run session: ${message(error)}`, error);
   if (statusOf(error) === 409) {
     const info = await client.volumes.get(volumeId).catch(() => undefined);
     if (info?.attached) out.volumeHeld = true;

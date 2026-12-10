@@ -526,10 +526,24 @@ export async function waitForImport(client: Client, template: TemplateInfo): Pro
 export function importError(name: string, error: unknown): Error {
   const status = statusOf(error);
   const reason = message(error);
-  if (status === 501) return new Error(`Image import is not enabled on this inis.run deployment (${reason})`);
-  if (status === 409) return new Error(`inis.run template ${name} already exists or is being imported (${reason})`);
-  if (status === 429) return new Error(`The inis.run template build queue is full; try again later (${reason})`);
-  return new Error(`Failed to create inis.run template ${name}: ${reason}`);
+  const text = status === 501 ? `Image import is not enabled on this inis.run deployment (${reason})`
+    : status === 409 ? `inis.run template ${name} already exists or is being imported (${reason})`
+      : status === 429 ? `The inis.run template build queue is full; try again later (${reason})`
+        : `Failed to create inis.run template ${name}: ${reason}`;
+  return withCause(text, error);
+}
+
+/** An Error that keeps the API error as its cause, with its status, code and retryable flag. */
+export function withCause(text: string, error: unknown): Error & { status?: number; code?: string; retryable?: boolean } {
+  const out = new Error(text) as Error & { status?: number; code?: string; retryable?: boolean; cause?: unknown };
+  out.cause = error;
+  if (error instanceof InisError) {
+    const e = error as InisError & { status?: number; code?: string; retryable?: boolean };
+    if (e.status !== undefined) out.status = e.status;
+    if (e.code !== undefined) out.code = e.code;
+    if (e.retryable !== undefined) out.retryable = e.retryable;
+  }
+  return out;
 }
 
 /** Longest wait for a session created from a checkpoint to come up. */

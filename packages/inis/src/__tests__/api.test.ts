@@ -155,7 +155,8 @@ describe('create', () => {
     };
     const started = Date.now();
     const error = await provider().sandbox.create({ volumes: [{ volume: 'vol_1', mountPath: '/workspace' }] }).catch((e) => e);
-    expect(error).toMatchObject({ volumeHeld: true });
+    expect(error).toMatchObject({ volumeHeld: true, status: 409, code: 'volume_in_use' });
+    expect((error as { cause?: unknown }).cause).toBeInstanceOf(Error);
     expect(String(error.message)).toMatch(/in use/);
     expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
     expect(Date.now() - started).toBeLessThan(2_000);
@@ -783,9 +784,12 @@ describe('template import', () => {
     [501, 'image import is disabled', /not enabled on this inis\.run deployment/],
     [409, 'template exists', /img already exists or is being imported/],
     [429, 'build queue full', /build queue is full; try again later/],
-  ])('explains a %i', async (status, error, expected) => {
-    responder = () => ({ status, body: { error } });
-    await expect(provider().template.create({ name: 'img', image: 'node:22' })).rejects.toThrow(expected);
+  ])('explains a %i', async (status, answer, expected) => {
+    responder = () => ({ status, body: { error: answer } });
+    const error = await provider().template.create({ name: 'img', image: 'node:22' }).catch((e: Error) => e) as Error;
+    expect(error.message).toMatch(expected);
+    expect(error).toMatchObject({ status });
+    expect((error as { cause?: unknown }).cause).toBeInstanceOf(Error);
   });
 });
 
