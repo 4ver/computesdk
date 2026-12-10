@@ -9,19 +9,22 @@
 import { randomUUID } from 'node:crypto';
 import { Client, Session } from '@inis-run/sdk';
 import type { SessionInfo, TemplateInfo } from '@inis-run/sdk';
-import { defineProvider, InstanceSizeError, ShellFileSystem } from '@computesdk/provider';
-import type { InstanceSizeManager, Provider, ProviderSnapshotManager, ProviderTemplateManager, RegionManager } from '@computesdk/provider';
+import { defineProvider, InstanceSizeError, ShellFileSystem, withVolumeSettle } from '@computesdk/provider';
+import type { InstanceSizeManager, Provider, ProviderSnapshotManager, ProviderTemplateManager, ProviderVolumeManager, RegionManager } from '@computesdk/provider';
 import type {
   CommandResult,
   CreateSnapshotOptions,
   CreateTemplateOptions,
+  CreateVolumeOptions,
   FileEntry,
   InstanceInfo,
   InstanceSizeClass,
   ListSnapshotsOptions,
   RunCommandOptions,
+  Volume,
 } from 'computesdk';
 import {
+  bindScript,
   buildScript,
   clientOf,
   createOptionsOf,
@@ -39,6 +42,8 @@ import {
   REQUEST_TIMEOUT_MARGIN_MS,
   timeoutOf,
   statusOf,
+  volumeIdOf,
+  volumePlanOf,
   waitUntilReady,
 } from './internal';
 import type { InisConfig } from './internal';
@@ -83,6 +88,49 @@ export interface InisTemplateOptions extends CreateTemplateOptions {
 }
 
 type CheckpointInfo = Awaited<ReturnType<Session['checkpoint']>>;
+/** `@inis-run/sdk` does not export it by name. */
+type VolumeInfo = Awaited<ReturnType<Client['volumes']['get']>>;
+
+/** A persistent volume. inis.run volumes have no names: address one by `id`. */
+export interface InisVolume extends Volume {
+  id: string;
+  sizeGb: number;
+  createdAt: Date;
+  attached: boolean;
+  /** The live or paused session holding it, when attached. */
+  sessionId?: string;
+  /** When its durable copy was last written (on session destroy); absent until then. */
+  lastSavedAt?: Date;
+  native: VolumeInfo;
+}
+
+function volumeOf(info: VolumeInfo): InisVolume {
+  return {
+    id: info.id,
+    sizeGb: info.sizeGb,
+    createdAt: new Date(info.createdAt),
+    attached: info.attached,
+    ...(info.sessionId && { sessionId: info.sessionId }),
+    ...(info.lastSavedAt && { lastSavedAt: new Date(info.lastSavedAt) }),
+    native: info,
+  };
+}
+
+const GIB = 1024 * 1024 * 1024;
+
+/**
+ * The error for a create that named a volume another session holds. When a
+ * live or paused session still has it attached, waiting will not help, so the
+ * error carries `volumeHeld` and core does not retry it.
+ */
+async function volumeError(client: Client, volumeId: string, error: unknown): Promise<Error> {
+  const out = new Error(`Failed to create inis.run session: ${message(error)}`) as Error & { volumeHeld?: boolean };
+  if (statusOf(error) === 409) {
+    const info = await client.volumes.get(volumeId).catch(() => undefined);
+    if (info?.attached) out.volumeHeld = true;
+  }
+  return out;
+}
 
 /** Checkpoint ids carry this prefix. */
 const CHECKPOINT_PREFIX = 'ckpt_';
@@ -223,14 +271,15 @@ function labelsOf(metadata?: Record<string, unknown>): Record<string, string> | 
 }
 
 /** The inis.run provider, with its own template options (`instanceId`, `image`). */
-export interface InisProvider extends Provider<InisInstance, InisTemplate, InisSnapshot> {
+export interface InisProvider extends Provider<InisInstance, InisTemplate, InisSnapshot, InisVolume> {
   snapshot: ProviderSnapshotManager<InisSnapshot>;
+  volume: ProviderVolumeManager<InisVolume>;
   template: ProviderTemplateManager<InisTemplate, InisTemplateOptions>;
   readonly sizes: InstanceSizeManager;
   readonly regions: RegionManager;
 }
 
-const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate, InisSnapshot>({
+const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate, InisSnapshot, InisVolume>({
   name: 'inis',
   // inis.run runs in the EU only; it has no US placement.
   regions: {
@@ -254,7 +303,9 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
       create: async (config, options) => {
         const client = clientOf(config);
         const snapshotId = options?.snapshotId;
+        const volume = volumePlanOf(options?.volumes);
         if (snapshotId !== undefined) {
+          if (volume) throw new Error('A session from an inis.run checkpoint keeps its source\'s disk; it cannot take a volume.');
           if (!snapshotId.startsWith(CHECKPOINT_PREFIX)) {
             throw new Error(`${snapshotId} is not an inis.run checkpoint id (${CHECKPOINT_PREFIX}...). A saved template is passed as templateId.`);
           }
@@ -285,16 +336,33 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
         // and is not replayed. The happy path stays at one request.
         const native = createOptionsOf(config, options);
         const createOptions = { ...native, idempotencyKey: native.idempotencyKey ?? `csdk-${randomUUID()}` };
+        let session: Session;
         try {
-          return wrap(config, client, await client.sessions.create(createOptions));
+          session = await client.sessions.create(createOptions);
         } catch (error) {
           if (mayHaveCreated(error)) {
             await client.sessions.create({ ...createOptions, wait: false })
               .then((orphan) => orphan.destroy())
               .catch(() => {});
           }
+          if (statusOf(error) === 401) fail('Failed to create inis.run session', error);
+          if (volume) throw await volumeError(client, volume.volumeId, error);
           fail('Failed to create inis.run session', error);
         }
+        // The volume is the session's /workspace disk; another mount path
+        // is a bind mount of it.
+        if (volume?.bindPath) {
+          try {
+            const result = await session.exec(bindScript(volume.bindPath));
+            if (result.exitCode !== 0) {
+              throw new Error(decode(result.stderr, result.stderrEncoding).trim() || `exit ${result.exitCode}`);
+            }
+          } catch (error) {
+            await session.destroy().catch(() => {});
+            fail(`Failed to mount the volume at ${volume.bindPath} (needs sudo)`, error);
+          }
+        }
+        return wrap(config, client, session);
       },
 
       getById: async (config, sessionId) => {
@@ -490,6 +558,44 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
         } catch (error) {
           if (statusOf(error) === 404) return;
           fail(`Failed to delete inis.run checkpoint ${snapshotId}`, error);
+        }
+      },
+    },
+
+    // Persistent volumes. A session takes one, as its /workspace disk; it
+    // outlives the session and attaches to one live or paused session at a time.
+    volume: {
+      create: async (config, options: CreateVolumeOptions) => {
+        const sizeGb = options?.sizeGb ?? (options?.sizeBytes !== undefined ? Math.max(1, Math.ceil(options.sizeBytes / GIB)) : undefined);
+        try {
+          return volumeOf(await clientOf(config).volumes.create(sizeGb !== undefined ? { sizeGb } : {}));
+        } catch (error) {
+          fail('Failed to create inis.run volume', error);
+        }
+      },
+      get: async (config, volumeId) => {
+        const id = volumeIdOf(volumeId);
+        try {
+          return volumeOf(await clientOf(config).volumes.get(id));
+        } catch (error) {
+          if (statusOf(error) === 404) return null;
+          fail(`Failed to get inis.run volume ${id}`, error);
+        }
+      },
+      list: async (config, options) => {
+        const volumes = (await clientOf(config).volumes.list()).map(volumeOf);
+        return options?.limit !== undefined ? volumes.slice(0, options.limit) : volumes;
+      },
+      // Right after its session is destroyed, a volume can still read as
+      // attached for a moment; the delete waits that out.
+      delete: async (config, volumeId) => {
+        const id = volumeIdOf(volumeId);
+        const client = clientOf(config);
+        try {
+          await withVolumeSettle(() => client.volumes.delete(id), { deadlineMs: 60_000, intervalMs: 1_000 });
+        } catch (error) {
+          if (statusOf(error) === 404) return;
+          fail(`Failed to delete inis.run volume ${id}`, error);
         }
       },
     },

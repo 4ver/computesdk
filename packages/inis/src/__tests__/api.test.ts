@@ -97,11 +97,55 @@ describe('create', () => {
     expect(calls[0].body!.size).toBeUndefined();
   });
 
-  it('mounts one volume as /workspace and refuses anything else', async () => {
+  it('mounts one volume as /workspace with no extra request', async () => {
     sessionThenExec();
     await provider().sandbox.create({ volumes: [{ volume: 'vol_1', mountPath: '/workspace' }] });
     expect(calls[0].body).toMatchObject({ volume_id: 'vol_1' });
-    await expect(provider().sandbox.create({ volumes: [{ volume: 'vol_1', mountPath: '/data' }] })).rejects.toThrow(/\/workspace/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('bind-mounts the volume at any other mount path', async () => {
+    sessionThenExec();
+    await provider().sandbox.create({ volumes: [{ volume: { id: 'vol_1' }, mountPath: '/mnt/bench-volume' }] });
+    expect(calls[0].body).toMatchObject({ volume_id: 'vol_1' });
+    expect(calls[1].path).toBe('/v1/sessions/s_1/exec');
+    expect(calls[1].body!.command!.join(' ')).toContain("sudo -n mount --bind /workspace '/mnt/bench-volume'");
+  });
+
+  it('destroys the session when the bind mount fails', async () => {
+    responder = (c) => {
+      if (c.method === 'POST' && c.path === '/v1/sessions') return { status: 200, body: live };
+      if (c.path === '/v1/sessions/s_1/exec') return { status: 200, body: { stdout: '', stderr: 'sudo: a password is required', exit_code: 1 } };
+      if (c.method === 'DELETE') return { status: 204 };
+      return { status: 200, body: live };
+    };
+    await expect(provider().sandbox.create({ volumes: [{ volume: 'vol_1', mountPath: '/data' }] })).rejects.toThrow(/\/data.*password/);
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === '/v1/sessions/s_1')).toBe(true);
+  });
+
+  it('refuses read-only, several volumes, a name, a path under /workspace and a checkpoint with a volume', async () => {
+    sessionThenExec();
+    const p = provider();
+    await expect(p.sandbox.create({ volumes: [{ volume: 'vol_1', mountPath: '/data', readOnly: true }] })).rejects.toThrow(/readOnly/);
+    await expect(p.sandbox.create({ volumes: [{ volume: 'vol_1', mountPath: '/a' }, { volume: 'vol_2', mountPath: '/b' }] })).rejects.toThrow(/one volume/);
+    await expect(p.sandbox.create({ volumes: [{ volume: 'my-volume', mountPath: '/data' }] })).rejects.toThrow(/by id/);
+    await expect(p.sandbox.create({ volumes: [{ volume: 'vol_1', mountPath: '/workspace/data' }] })).rejects.toThrow(/cannot be inside it/);
+    await expect(p.sandbox.create({ snapshotId: 'ckpt_1', volumes: [{ volume: 'vol_1', mountPath: '/workspace' }] })).rejects.toThrow(/cannot take a volume/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('fails at once on a volume a live session holds, without core retrying it', async () => {
+    responder = (c) => {
+      if (c.method === 'POST' && c.path === '/v1/sessions') return { status: 409, body: { error: 'volume "vol_1" is currently in use (attached or being attached elsewhere); retry', code: 'volume_in_use' } };
+      if (c.path === '/v1/volumes/vol_1') return { status: 200, body: { id: 'vol_1', size_gb: 1, created_at: '2026-12-01T00:00:00Z', attached: true, session_id: 's_9' } };
+      return { status: 404, body: {} };
+    };
+    const started = Date.now();
+    const error = await provider().sandbox.create({ volumes: [{ volume: 'vol_1', mountPath: '/workspace' }] }).catch((e) => e);
+    expect(error).toMatchObject({ volumeHeld: true });
+    expect(String(error.message)).toMatch(/in use/);
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 
   it('refuses an image', async () => {
@@ -539,5 +583,41 @@ describe('sizes', () => {
     expect(sizes.resolve('2xl').status).toBe('unsupported');
     expect(sizes.resolve('md', { snapshotId: 'ckpt_1' }).status).toBe('unsupported');
     expect(() => sizes.resolve('md', { vcpus: 2 })).toThrow(/cannot combine/);
+  });
+});
+
+describe('volume', () => {
+  const vol = { id: 'vol_1', size_gb: 2, created_at: '2026-12-01T00:00:00Z', attached: false };
+
+  it('creates a volume, rounding sizeBytes up to whole GiB', async () => {
+    responder = () => ({ status: 200, body: vol });
+    const v = await provider().volume.create({ name: 'ignored', sizeBytes: 1.5 * 1024 ** 3 });
+    expect(calls[0]).toMatchObject({ method: 'POST', path: '/v1/volumes', body: { size_gb: 2 } });
+    expect(v).toMatchObject({ id: 'vol_1', sizeGb: 2, attached: false });
+    await provider().volume.create({ name: 'default' });
+    expect(calls[1].body).toEqual({});
+  });
+
+  it('gets, lists and treats an unknown id as missing', async () => {
+    responder = (c) => c.path === '/v1/volumes' ? { status: 200, body: { volumes: [vol, { ...vol, id: 'vol_2' }] } }
+      : c.path === '/v1/volumes/vol_1' ? { status: 200, body: vol } : { status: 404, body: { error: 'not found' } };
+    expect(await provider().volume.get('vol_1')).toMatchObject({ id: 'vol_1' });
+    expect(await provider().volume.get('vol_404')).toBeNull();
+    expect((await provider().volume.list()).map((v) => v.id)).toEqual(['vol_1', 'vol_2']);
+    expect(await provider().volume.list({ limit: 1 })).toHaveLength(1);
+    await expect(provider().volume.get('by-name')).rejects.toThrow(/by id/);
+  });
+
+  it('deletes once the volume has detached, and ignores one already gone', async () => {
+    let attempts = 0;
+    responder = (c) => {
+      if (c.method === 'DELETE' && c.path === '/v1/volumes/vol_1') {
+        return ++attempts < 2 ? { status: 409, body: { error: 'volume is attached to a live or paused session; destroy the session first' } } : { status: 204 };
+      }
+      return { status: 404, body: { error: 'not found' } };
+    };
+    await provider().volume.delete('vol_1');
+    expect(attempts).toBe(2);
+    await provider().volume.delete('vol_2');
   });
 });

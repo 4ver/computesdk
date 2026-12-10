@@ -288,10 +288,44 @@ export function buildScript(command: string, options?: RunCommandOptions): strin
   return script;
 }
 
-function volumeId(volume: string | Volume): string {
+/** Volume ids carry this prefix; inis.run volumes have no names. */
+export const VOLUME_PREFIX = 'vol_';
+
+/** A volume's id, refusing anything that is not one. */
+export function volumeIdOf(volume: string | Volume): string {
   const id = typeof volume === 'string' ? volume : volume.id ?? volume.name;
-  if (!id) throw new Error('An inis.run volume is addressed by its id (vol_...).');
+  if (!id || !id.startsWith(VOLUME_PREFIX)) {
+    throw new Error(`inis.run volumes are addressed by id (${VOLUME_PREFIX}...), not by name; got ${id ?? 'none'}.`);
+  }
   return id;
+}
+
+/** Where a session's volume shows up: the volume is the session's /workspace disk, bind-mounted at any other path asked for. */
+export interface VolumePlan {
+  volumeId: string;
+  /** A path other than /workspace to bind-mount /workspace at after create. */
+  bindPath?: string;
+}
+
+/** The one volume a session can take, from ComputeSDK's `volumes`. */
+export function volumePlanOf(volumes: CreateInstanceOptions['volumes']): VolumePlan | undefined {
+  if (!volumes || volumes.length === 0) return undefined;
+  const mounts = volumes as VolumeMount[];
+  if (mounts.length > 1) throw new Error('An inis.run session takes one volume; got ' + mounts.length + '.');
+  const [mount] = mounts;
+  if (mount.readOnly) throw new Error('inis.run mounts a volume read-write only; readOnly is not supported.');
+  const path = mount.mountPath ?? WORKSPACE;
+  if (!posix.isAbsolute(path)) throw new Error(`Volume mountPath must be absolute; got ${path}.`);
+  const normalized = posix.normalize(path).replace(/(.)\/$/, '$1');
+  if (normalized !== WORKSPACE && (inWorkspace(normalized) || normalized === '/')) {
+    throw new Error(`A volume is the session's ${WORKSPACE}; a second path for it cannot be inside it (${normalized}).`);
+  }
+  return { volumeId: volumeIdOf(mount.volume), ...(normalized !== WORKSPACE && { bindPath: normalized }) };
+}
+
+/** The script that makes the volume (the session's /workspace) visible at `path` too. */
+export function bindScript(path: string): string {
+  return `sudo -n mkdir -p ${quote(path)} && sudo -n mount --bind ${WORKSPACE} ${quote(path)}`;
 }
 
 /** Native create options from ComputeSDK's. */
@@ -329,13 +363,8 @@ export function createOptionsOf(config: InisConfig, options: CreateInstanceOptio
     out.maxLifetimeMs = timeout;
   }
 
-  if (volumes && volumes.length > 0) {
-    const [mount, ...rest] = volumes as VolumeMount[];
-    if (rest.length > 0 || mount.mountPath !== '/workspace' || mount.readOnly) {
-      throw new Error('An inis.run session takes one volume, as its read-write /workspace.');
-    }
-    out.volumeId = volumeId(mount.volume);
-  }
+  const plan = volumePlanOf(volumes);
+  if (plan) out.volumeId = plan.volumeId;
   return out;
 }
 

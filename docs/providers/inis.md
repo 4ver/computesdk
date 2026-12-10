@@ -76,7 +76,7 @@ interface InisConfig {
 }
 ```
 
-`create()` accepts `templateId` (an official template like `python-3.13` or `node-24`, or your own), `snapshotId` (a checkpoint id, `ckpt_…`; a saved template goes in `templateId`), `metadata` (stored as labels), `timeout` (a lifetime of up to 24 hours; a longer one sets none) and `volumes` (one read-write volume by id, mounted as `/workspace`). Set size with `sizeClass`, or pass native `vcpus` and `memMb`. Other `@inis-run/sdk` session options, such as `idleTimeoutMs` and `diskGb`, pass through. `egress` is ComputeSDK's egress router; inis.run's own policy is `egressPolicy` above.
+`create()` accepts `templateId` (an official template like `python-3.13` or `node-24`, or your own), `snapshotId` (a checkpoint id, `ckpt_…`; a saved template goes in `templateId`), `metadata` (stored as labels), `timeout` (a lifetime of up to 24 hours; a longer one sets none) and `volumes` (one read-write volume by id, at any `mountPath`). Set size with `sizeClass`, or pass native `vcpus` and `memMb`. Other `@inis-run/sdk` session options, such as `idleTimeoutMs` and `diskGb`, pass through. `egress` is ComputeSDK's egress router; inis.run's own policy is `egressPolicy` above.
 
 ## Standard sizes
 
@@ -121,7 +121,7 @@ const copy = await compute.instances.create({ snapshotId: snapshot.id });
 - **Concurrency** - An account runs up to 10 live sessions at once by default. More fail with `account_concurrency_exceeded`.
 - **Sized sessions** - Sessions created with `sizeClass` (or `vcpus`/`memMb`) share an awake cap, 8 vCPU / 16 GiB by default on a funded account.
 - **Snapshots** - `snapshot.list` needs `{ instanceId }`: checkpoints are listed per session.
-- **Volumes** - A volume replaces `/workspace`. Create one with `client.volumes.create` from `@inis-run/sdk`; this provider has no `volume` namespace.
+- **Volumes** - A session takes one read-write volume, which is its `/workspace`; another `mountPath` is a bind mount of it (needs sudo). One live session holds a volume at a time. Volumes have ids, not names, and are up to 10 GiB.
 - **Images** - `create({ image })` is not supported. Import the image as a template first.
 - **Region** - Sessions run in the EU only, so `regionMode: 'only'` with a US `regionClass` fails at create time.
 
