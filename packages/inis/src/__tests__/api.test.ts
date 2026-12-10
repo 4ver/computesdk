@@ -860,6 +860,22 @@ describe('template import', () => {
     expect(await provider().template.create({ name: 'img', image: 'node:22' })).toMatchObject({ status: 'ready' });
   });
 
+  it('retries a dropped connection while polling', async () => {
+    importing([{ status: 'building' }, { status: 'ready' }]);
+    const inner = responder;
+    let drops = 0;
+    responder = (c) => (c.method === 'GET' && c.path === '/v1/templates' && drops++ < 1 ? { status: 200, reset: true } : inner(c));
+    expect(await provider().template.create({ name: 'img', image: 'node:22' })).toMatchObject({ status: 'ready' });
+  });
+
+  it('does not retry an error that is not the API or the network', async () => {
+    importing([{ status: 'building' }]);
+    const inner = responder;
+    responder = (c) => (c.method === 'GET' && c.path === '/v1/templates' ? { status: 200, raw: '{not json', contentType: 'application/json' } : inner(c));
+    await expect(provider().template.create({ name: 'img', image: 'node:22' })).rejects.toThrow(SyntaxError);
+    expect(lists()).toBe(1);
+  });
+
   it('throws the build error of a failed import', async () => {
     importing([{ status: 'building' }, { status: 'failed', build_error: 'manifest unknown' }]);
     await expect(provider().template.create({ name: 'img', image: 'nope:1' })).rejects.toThrow(/img failed to import: manifest unknown/);

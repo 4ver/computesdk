@@ -537,15 +537,27 @@ export async function waitForImport(client: Client, template: TemplateInfo): Pro
       templates = await client.templates.list();
     } catch (error) {
       // A blip in the poll is not a failed import: retry until the deadline.
-      const status = statusOf(error);
-      const retryable = (error as { retryable?: unknown })?.retryable === true || status === undefined || status >= 500 || status === 429;
-      if (retryable && Date.now() < deadline) continue;
+      if (retryablePoll(error) && Date.now() < deadline) continue;
       throw error;
     }
     const found = templates.find((t) => t.name === template.name);
     if (!found) throw new Error(`inis.run template ${template.name} disappeared while importing`);
     current = found;
   }
+}
+
+/**
+ * A poll error worth retrying: an API error marked retryable, a 429 or a 5xx,
+ * or a network failure (fetch's "fetch failed", or a timeout). Anything else,
+ * such as a TypeError from a bug, is not.
+ */
+export function retryablePoll(error: unknown): boolean {
+  if (error instanceof InisError) {
+    const status = statusOf(error);
+    return (error as { retryable?: unknown }).retryable === true || status === 429 || (status !== undefined && status >= 500);
+  }
+  if (!(error instanceof Error)) return false;
+  return error.name === 'AbortError' || error.name === 'TimeoutError' || (error instanceof TypeError && /fetch failed/i.test(error.message));
 }
 
 /** A clearer error for the answers an image import can get. */
