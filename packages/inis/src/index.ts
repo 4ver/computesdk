@@ -30,6 +30,7 @@ import {
   createOptionsOf,
   decode,
   fail,
+  importError,
   inWorkspace,
   JSON_WRITE_LIMIT_BYTES,
   message,
@@ -44,6 +45,7 @@ import {
   statusOf,
   volumeIdOf,
   volumePlanOf,
+  waitForImport,
   waitUntilReady,
 } from './internal';
 import type { InisConfig } from './internal';
@@ -87,6 +89,8 @@ export interface InisTemplate {
 export interface InisTemplateOptions extends CreateTemplateOptions {
   instanceId?: string;
   image?: string;
+  /** For `image`: wait until the import is ready (default true, up to 15 minutes). `false` returns it queued. */
+  wait?: boolean;
 }
 
 type CheckpointInfo = Awaited<ReturnType<Session['checkpoint']>>;
@@ -611,16 +615,26 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
         if ((options.instanceId === undefined) === (options.image === undefined)) {
           throw new Error('Pass instanceId (save a session as a template) or image (import an OCI image), not both or neither.');
         }
-        try {
-          const template = options.instanceId !== undefined
-            ? await client.sessions.attach(options.instanceId).saveAsTemplate(options.name, {
+        if (options.instanceId !== undefined) {
+          try {
+            return templateOf(await client.sessions.attach(options.instanceId).saveAsTemplate(options.name, {
               ...(options.description && { description: options.description }),
-            })
-            : await client.templates.import(options.image!, options.name);
-          return templateOf(template);
-        } catch (error) {
-          fail(`Failed to create inis.run template ${options.name}`, error);
+            }));
+          } catch (error) {
+            fail(`Failed to create inis.run template ${options.name}`, error);
+          }
         }
+        // An import is queued, then built; it is usable once ready.
+        let imported;
+        try {
+          imported = await client.templates.import(options.image!, options.name, {
+            ...(options.description && { description: options.description }),
+          });
+        } catch (error) {
+          if (statusOf(error) === 401) fail('Failed to create inis.run template', error);
+          throw importError(options.name, error);
+        }
+        return templateOf(options.wait === false ? imported : await waitForImport(client, imported));
       },
       list: async (config, options) => {
         const templates = (await clientOf(config).templates.list()).map(templateOf);

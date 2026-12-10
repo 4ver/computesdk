@@ -478,6 +478,40 @@ export function createOptionsOf(config: InisConfig, options: CreateInstanceOptio
   return out;
 }
 
+/** How an image import is waited on: a list every `intervalMs`, for at most `timeoutMs`. Tests shorten it. */
+export const IMPORT_WAIT = { intervalMs: 2_000, timeoutMs: 15 * 60 * 1000 };
+
+type TemplateInfo = Awaited<ReturnType<Client['templates']['import']>>;
+
+/** Polls `templates.list()` (the API has no single-template get) until an import is ready; throws if it fails or takes too long. */
+export async function waitForImport(client: Client, template: TemplateInfo): Promise<TemplateInfo> {
+  const deadline = Date.now() + IMPORT_WAIT.timeoutMs;
+  let current = template;
+  for (;;) {
+    if (current.status === 'ready' || current.status === undefined) return current;
+    if (current.status === 'failed') {
+      throw new Error(`inis.run template ${current.name} failed to import: ${current.buildError ?? 'no reason given'}`);
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`inis.run template ${current.name} is still ${current.status} after ${Math.round(IMPORT_WAIT.timeoutMs / 60_000)} minutes; it keeps building, check template.list()`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, IMPORT_WAIT.intervalMs));
+    const found = (await client.templates.list()).find((t) => t.name === template.name);
+    if (!found) throw new Error(`inis.run template ${template.name} disappeared while importing`);
+    current = found;
+  }
+}
+
+/** A clearer error for the answers an image import can get. */
+export function importError(name: string, error: unknown): Error {
+  const status = statusOf(error);
+  const reason = message(error);
+  if (status === 501) return new Error(`Image import is not enabled on this inis.run deployment (${reason})`);
+  if (status === 409) return new Error(`inis.run template ${name} already exists or is being imported (${reason})`);
+  if (status === 429) return new Error(`The inis.run template build queue is full; try again later (${reason})`);
+  return new Error(`Failed to create inis.run template ${name}: ${reason}`);
+}
+
 /** Longest wait for a session created from a checkpoint to come up. */
 const READY_TIMEOUT_MS = 5 * 60 * 1000;
 /** Poll delays; the last one repeats. */

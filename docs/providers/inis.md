@@ -103,7 +103,7 @@ Without a size, a session uses the account default (1 vCPU / 2 GiB). `sizeClass`
 - **Ports** - `getUrl({ port })` returns a public URL. With `public: false` the URL carries the session's ingress token instead.
 - **Pause** - `pause()` keeps memory and running processes; `resume()` or the next command picks up where they stopped.
 - **Snapshots** - `snapshot.create(id)` checkpoints memory and disk without stopping the session. `create({ snapshotId })` starts a new session from it, processes still running. Delete with `snapshot.delete(id)`.
-- **Templates** - `template.create({ name, instanceId })` saves a session; `template.create({ name, image })` imports a public OCI image. Start from one with `create({ templateId })`.
+- **Templates** - `template.create({ name, instanceId })` saves a session; `template.create({ name, image })` imports a public OCI image and waits until it is ready (up to 15 minutes; `wait: false` returns it queued). Start from one with `create({ templateId })`.
 
 ```typescript
 // Save a set-up session as a template and start others from it

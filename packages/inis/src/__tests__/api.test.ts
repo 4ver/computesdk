@@ -6,7 +6,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inis } from '../index';
-import { buildScript } from '../internal';
+import { buildScript, IMPORT_WAIT } from '../internal';
 
 interface Call { method: string; path: string; body?: Record<string, unknown> & { command?: string[]; name?: string; timeout_ms?: number }; rawBody: Buffer; auth?: string; idempotencyKey?: string }
 
@@ -693,6 +693,60 @@ describe('snapshots and templates', () => {
     expect(calls[1].method).toBe('POST');
     expect(JSON.stringify(calls[1].body)).toContain('node:22');
     await expect(provider().template.create({ name: 'x' })).rejects.toThrow(/instanceId/);
+  });
+});
+
+describe('template import', () => {
+  const saved = { ...IMPORT_WAIT };
+  beforeEach(() => { IMPORT_WAIT.intervalMs = 5; IMPORT_WAIT.timeoutMs = 2_000; });
+  afterEach(() => { Object.assign(IMPORT_WAIT, saved); });
+
+  /** An import answered `queued`, then each list shows the next of `states`. */
+  function importing(states: Record<string, unknown>[]) {
+    let polls = 0;
+    responder = (c) => {
+      if (c.method === 'POST' && c.path === '/v1/templates') return { status: 200, body: { name: 'img', kind: 'user', status: 'queued', queue_position: 1 } };
+      if (c.method === 'GET' && c.path === '/v1/templates') {
+        const state = states[Math.min(polls++, states.length - 1)];
+        return { status: 200, body: { templates: [{ name: 'other', status: 'ready' }, { name: 'img', kind: 'user', ...state }] } };
+      }
+      return { status: 404, body: {} };
+    };
+  }
+  const lists = () => calls.filter((c) => c.method === 'GET' && c.path === '/v1/templates').length;
+
+  it('waits until the import is ready', async () => {
+    importing([{ status: 'queued' }, { status: 'building' }, { status: 'ready', source_image: 'node:22' }]);
+    const t = await provider().template.create({ name: 'img', image: 'node:22', description: 'node' });
+    expect(t).toMatchObject({ id: 'img', status: 'ready', sourceImage: 'node:22' });
+    expect(calls[0].body).toEqual({ from_image: 'node:22', name: 'img', description: 'node' });
+    expect(lists()).toBe(3);
+  });
+
+  it('throws the build error of a failed import', async () => {
+    importing([{ status: 'building' }, { status: 'failed', build_error: 'manifest unknown' }]);
+    await expect(provider().template.create({ name: 'img', image: 'nope:1' })).rejects.toThrow(/img failed to import: manifest unknown/);
+  });
+
+  it('gives up on an import that never finishes', async () => {
+    IMPORT_WAIT.timeoutMs = 50;
+    importing([{ status: 'building' }]);
+    await expect(provider().template.create({ name: 'img', image: 'node:22' })).rejects.toThrow(/still building after/);
+  });
+
+  it('returns the queued import with wait: false', async () => {
+    importing([{ status: 'ready' }]);
+    expect(await provider().template.create({ name: 'img', image: 'node:22', wait: false })).toMatchObject({ status: 'queued' });
+    expect(lists()).toBe(0);
+  });
+
+  it.each([
+    [501, 'image import is disabled', /not enabled on this inis\.run deployment/],
+    [409, 'template exists', /img already exists or is being imported/],
+    [429, 'build queue full', /build queue is full; try again later/],
+  ])('explains a %i', async (status, error, expected) => {
+    responder = () => ({ status, body: { error } });
+    await expect(provider().template.create({ name: 'img', image: 'node:22' })).rejects.toThrow(expected);
   });
 });
 
