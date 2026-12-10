@@ -1,8 +1,8 @@
 # @computesdk/inis
 
-[inis.run](https://inis.run) provider for ComputeSDK. Run untrusted or AI-generated code in isolated Linux VMs hosted in the EU. Sessions start in under a second, with persistent sessions when you need them.
+[inis.run](https://inis.run) provider for ComputeSDK. Isolated Linux VMs in the EU that start in under a second.
 
-The default `base` template is Debian 13 with Node.js and Python. Commands run in `/workspace` as the `sandbox` user (with sudo).
+The default `base` template is Debian 13 with Node.js and Python. Commands run in `/workspace` as the `sandbox` user, which has sudo.
 
 ## Installation
 
@@ -25,18 +25,13 @@ import { inis } from '@computesdk/inis';
 
 const compute = inis({ apiKey: process.env.INIS_API_KEY });
 
-// Create a session
 const sandbox = await compute.instances.create();
-
-// Run a command
 const result = await sandbox.runCommand('node -v');
 console.log(result.stdout);
 
-// Work with files
 await sandbox.filesystem.writeFile('/workspace/hello.py', 'print("Hello from inis.run!")');
 console.log((await sandbox.runCommand('python3 hello.py')).stdout);
 
-// Clean up
 await sandbox.destroy();
 ```
 
@@ -44,7 +39,7 @@ await sandbox.destroy();
 
 ```typescript
 interface InisConfig {
-  /** API key - if not provided, will use the INIS_API_KEY env var */
+  /** API key (default: the INIS_API_KEY env var) */
   apiKey?: string;
   /** API base URL (INIS_BASE_URL; default https://api.inis.run) */
   baseUrl?: string;
@@ -54,10 +49,12 @@ interface InisConfig {
   namePrefix?: string;
   /** HTTP timeout for each API request, in ms (default 120000) */
   requestTimeoutMs?: number;
+  /** inis.run's outbound network policy for every session, e.g. { mode: 'deny', allow: ['api.openai.com'] } */
+  egressPolicy?: { mode?: 'allow' | 'deny'; allow?: string[] };
 }
 ```
 
-`create()` accepts `templateId` (an official template like `python-3.13` or `node-24`, or your own), `snapshotId`, `envs`, `name`, `metadata` (stored as labels), `timeout` (up to 24 hours), and `volumes` (one volume mounted as `/workspace`). Set size with `sizeClass`, or pass native `vcpus` and `memMb`. Other `@inis-run/sdk` options (`idleTimeoutMs`, `egress`, `diskGb`) pass through.
+`create()` accepts `templateId` (an official template like `python-3.13` or `node-24`, or your own), `snapshotId` (a checkpoint id, `ckpt_…`; a saved template goes in `templateId`), `metadata` (stored as labels), `timeout` (the session's lifetime, up to 24 hours) and `volumes` (one read-write volume by id, mounted as `/workspace`). Set size with `sizeClass`, or pass native `vcpus` and `memMb`. Other `@inis-run/sdk` session options, such as `idleTimeoutMs` and `diskGb`, pass through. `egress` is ComputeSDK's egress router; inis.run's own policy is `egressPolicy` above.
 
 ## Sizes
 
@@ -71,44 +68,44 @@ Without a size, a session uses the account default (1 vCPU / 2 GiB). `sizeClass`
 | `lg` | 4 vCPU / 8192 MiB |
 | `xl` | 8 vCPU / 16384 MiB |
 
-`2xl` and `3xl` are unsupported. Sessions started from a checkpoint keep the source size, so `sizeClass` cannot be combined with `snapshotId`.
+`2xl` and `3xl` are unsupported. Sessions started from a checkpoint or on a volume keep their source's size, so `sizeClass` cannot be combined with `snapshotId` or `volumes`.
 
-## Features
+## Commands, files and ports
 
-- **Commands** - `runCommand` runs in a bash login shell and supports `cwd`, `env`, `timeout`, and `background`. Timed-out commands exit with code 124.
-- **Streaming** - `onStdout` and `onStderr` stream output directly from inis.run's exec API.
-- **Processes** - `startProcess` uses ComputeSDK's shell process runtime.
-- **Filesystem** - Files under `/workspace` use inis.run's file API. Other paths and directory listings run over the shell.
-- **Ports** - `getUrl({ port })` returns a public `https://<port>-<id>.<region>.inis.run` URL. Pass `public: false` for a URL gated by the session's ingress token.
-- **Pause and resume** - `pause()` preserves memory and running processes; `resume()` picks up where they left off. Paused sessions also wake on the next command.
-- **Snapshots** - `snapshot.create(id)` checkpoints memory and disk without stopping the session. `create({ snapshotId })` boots a new session from that checkpoint with processes still running. One checkpoint can start multiple sessions and stays around until `snapshot.delete(id)`.
-- **Templates** - `template.create({ name, instanceId })` saves a session as a template; `template.create({ name, image })` imports a public OCI image (queued until `status` is `ready`). Boot from it with `create({ templateId })`, list yours and official ones with `template.list()`, and remove yours with `template.delete(id)`.
+- **Commands** - `runCommand` runs in a bash login shell. A timed-out command exits with code 124.
+- **Streaming** - `onStdout` and `onStderr` stream from the exec API.
+- **Processes** - `startProcess` runs the process in the session's shell and tracks it through ComputeSDK's shell process layer.
+- **Filesystem** - Paths under `/workspace` use inis.run's file API. Other paths and directory listings go through the shell.
+- **Ports** - `getUrl({ port })` returns a public URL. With `public: false` the URL carries the session's ingress token instead.
+- **Pause** - `pause()` keeps memory and running processes; `resume()` or the next command picks up where they stopped.
+- **Snapshots** - `snapshot.create(id)` checkpoints memory and disk without stopping the session. `create({ snapshotId })` starts a new session from it, processes still running. Delete with `snapshot.delete(id)`.
+- **Templates** - `template.create({ name, instanceId })` saves a session; `template.create({ name, image })` imports a public OCI image. Start from one with `create({ templateId })`.
 
 ```typescript
-// Set one session up, keep it as a template, and start others from it
+// Save a set-up session as a template and start others from it
 await sandbox.runCommand('sudo npm install -g typescript');
 const template = await compute.template.create({ name: 'node-tools', instanceId: sandbox.instanceId });
 const worker = await compute.instances.create({ templateId: template.id });
 
-// Or checkpoint a running session and start copies of it
+// Or checkpoint a running session and start a copy of it
 const snapshot = await compute.snapshot.create(worker.instanceId);
 const copy = await compute.instances.create({ snapshotId: snapshot.id });
 ```
 
 ## Limitations
 
-- **Command timeout** - Commands time out after 30 seconds by default. Pass `timeout` (up to 1 hour) for longer runs.
-- **Lifetime** - Sessions run until destroyed, or up to 24 hours when `timeout` is set on `create()`. A session kept awake for 24 hours does a brief pause/resume cycle (a few seconds).
-- **Concurrency** - Accounts default to 10 live sessions at once. Exceeding the cap fails with `account_concurrency_exceeded`.
-- **Sized sessions** - Sessions created with `sizeClass` (or `vcpus`/`memMb`) share an awake resource cap (default 8 vCPU / 16 GiB on a funded account).
-- **Snapshots** - `snapshot.list` requires `{ instanceId }`, because inis.run lists checkpoints per session.
-- **Volumes** - A volume replaces `/workspace` rather than mounting at an arbitrary path. Create volumes via `@inis-run/sdk` (`client.volumes.create`); this provider has no `volume` namespace.
+- **Command timeout** - A command stops after 30 seconds unless `timeout` is set, up to 1 hour.
+- **Lifetime** - Sessions run until destroyed, or up to 24 hours if `timeout` is set. A session awake for 24 hours pauses and resumes once, taking a few seconds.
+- **Concurrency** - An account runs up to 10 live sessions at once by default. More fail with `account_concurrency_exceeded`.
+- **Sized sessions** - Sessions created with `sizeClass` (or `vcpus`/`memMb`) share an awake cap, 8 vCPU / 16 GiB by default on a funded account.
+- **Snapshots** - `snapshot.list` needs `{ instanceId }`: checkpoints are listed per session.
+- **Volumes** - A volume replaces `/workspace`. Create one with `client.volumes.create` from `@inis-run/sdk`; this provider has no `volume` namespace.
 - **Images** - `create({ image })` is not supported. Import the image as a template first.
-- **Region** - Sessions run in the EU. Because `regionClass` targets US regions, passing `regionMode: 'only'` fails at create time.
+- **Region** - Sessions run in the EU only, so `regionMode: 'only'` with a US `regionClass` fails at create time.
 
 ## Billing
 
-Awake time is billed by vCPU and memory. A paused session pays for storage only. See [pricing](https://inis.run/pricing).
+Awake time is billed per vCPU-hour and GB-hour of RAM; disk per GB-month. A paused session pays for disk only. See [pricing](https://inis.run/pricing).
 
 ## License
 

@@ -1,7 +1,7 @@
 {
   "name": "@computesdk/inis",
   "version": "0.1.0",
-  "description": "inis.run sandbox adapter for ComputeSDK. Isolated Linux VMs in the EU that start in under a second.",
+  "description": "inis.run provider for ComputeSDK. Isolated Linux VMs in the EU that start in under a second.",
   "author": "inis.run",
   "license": "MIT",
   "main": "./dist/index.js",
