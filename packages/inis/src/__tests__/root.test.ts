@@ -7,12 +7,22 @@ describe.skipIf(!process.env.INIS_API_KEY)('inis runAsRoot (live)', () => {
     const sandbox = await inis({ runAsRoot: true }).sandbox.create();
     const user = await inis({}).sandbox.getById(sandbox.sandboxId);
     try {
-      // The sandbox user's PATH is kept; HOME is root's.
-      const userPath = (await user!.runCommand('echo $PATH')).stdout;
-      expect((await sandbox.runCommand('echo $PATH')).stdout).toBe(userPath);
+      // The sandbox user's PATH is kept, plus any sbin directory it lacks; HOME is root's.
+      const userPath = (await user!.runCommand('echo $PATH')).stdout.trim();
+      const extra = ['/usr/local/sbin', '/usr/sbin', '/sbin'].filter((d) => !userPath.split(':').includes(d));
+      expect((await sandbox.runCommand('echo $PATH')).stdout).toBe([userPath, ...extra].join(':') + '\n');
       expect((await sandbox.runCommand('echo $HOME')).stdout).toBe('/root\n');
       const r = await sandbox.runCommand('id -u; pwd; python3 -c "import socket; s=socket.socket(); s.bind((\'\', 80)); print(\'bound\')"');
       expect(r).toMatchObject({ exitCode: 0, stdout: '0\n/workspace\nbound\n' });
+    } finally {
+      await sandbox.destroy();
+    }
+  }, 120_000);
+
+  it('finds sbin tools such as iptables and dockerd', async () => {
+    const sandbox = await inis({ runAsRoot: true }).sandbox.create(process.env.INIS_ROOT_TEMPLATE ? { templateId: process.env.INIS_ROOT_TEMPLATE } : undefined);
+    try {
+      expect(await sandbox.runCommand('command -v iptables dockerd')).toMatchObject({ exitCode: 0 });
     } finally {
       await sandbox.destroy();
     }

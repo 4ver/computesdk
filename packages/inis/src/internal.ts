@@ -430,6 +430,9 @@ export function decode(text: string, encoding?: 'base64'): string {
   return encoding === 'base64' ? Buffer.from(text, 'base64').toString('utf8') : text;
 }
 
+/** Sets `p` to PATH plus whichever sbin directories it lacks, for commands run as root. */
+const ROOT_PATH = 'p=$PATH; for d in /usr/local/sbin /usr/sbin /sbin; do case ":$p:" in *":$d:"*) ;; *) p="$p:$d";; esac; done;';
+
 /** The exec API takes no env and only a cwd under /workspace, so both go into the script. */
 export function buildScript(command: string, options?: RunCommandOptions, asRoot = false): string {
   let script = command;
@@ -444,7 +447,8 @@ export function buildScript(command: string, options?: RunCommandOptions, asRoot
   // As root: the working directory and the sandbox user's PATH are kept;
   // HOME is root's (/root), as in a root shell. No login shell, so root's
   // profile does not reset PATH.
-  if (asRoot) script = `sudo -n -H env "PATH=$PATH" bash -c ${quote(script)}`;
+  // The sbin directories (iptables, sysctl, dockerd) are added when missing.
+  if (asRoot) script = `${ROOT_PATH} sudo -n -H env "PATH=$p" bash -c ${quote(script)}`;
   if (options?.background) script = `nohup bash -c ${quote(script)} > /dev/null 2>&1 &`;
   return script;
 }

@@ -6,7 +6,13 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inis } from '../index';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { buildScript, IMPORT_WAIT, retryablePoll } from '../internal';
+
+const ROOT_PATH = 'p=$PATH; for d in /usr/local/sbin /usr/sbin /sbin; do case ":$p:" in *":$d:"*) ;; *) p="$p:$d";; esac; done; ';
 
 interface Call { method: string; path: string; body?: Record<string, unknown> & { command?: string[]; name?: string; timeout_ms?: number }; rawBody: Buffer; auth?: string; idempotencyKey?: string }
 
@@ -271,12 +277,12 @@ describe('runCommand', () => {
     const sb = await provider({ runAsRoot: true }).sandbox.create();
     await sb.runCommand('id -u', { cwd: '/tmp' });
     const exec = calls.find((c) => c.path.endsWith('/exec'))!;
-    expect(exec.body!.command).toEqual(['bash', '-lc', `sudo -n -H env "PATH=$PATH" bash -c 'cd '\\''/tmp'\\'' && { id -u\n}'`]);
+    expect(exec.body!.command).toEqual(['bash', '-lc', `${ROOT_PATH}sudo -n -H env "PATH=$p" bash -c 'cd '\\''/tmp'\\'' && { id -u\n}'`]);
     sessionThenStream(sse([['exit', '{"exit_code":0}']]));
     calls = [];
     const streamed = await provider({ runAsRoot: true }).sandbox.create();
     await streamed.runCommand('id -u', { onStdout: () => {} });
-    expect(calls.find((c) => c.path.includes('/exec'))!.body!.command).toEqual(['bash', '-lc', `sudo -n -H env "PATH=$PATH" bash -c 'id -u'`]);
+    expect(calls.find((c) => c.path.includes('/exec'))!.body!.command).toEqual(['bash', '-lc', `${ROOT_PATH}sudo -n -H env "PATH=$p" bash -c 'id -u'`]);
   });
 
   it('runs commands as the sandbox user by default', async () => {
@@ -731,7 +737,7 @@ describe('filesystem', () => {
     await expect((await provider().sandbox.create()).filesystem.readFile('/workspace/root.txt')).rejects.toThrow(/permission denied/);
     const sb = await provider({ runAsRoot: true }).sandbox.create();
     expect(await sb.filesystem.readFile('/workspace/root.txt')).toBe('from shell');
-    expect(execs().at(-1)!.body!.command![2]).toMatch(/^sudo -n /);
+    expect(execs().at(-1)!.body!.command![2]).toMatch(/sudo -n -H env "PATH=\$p" bash -c /);
   });
 
   it('reads a large file in parallel parts, leaving no parts behind', async () => {
@@ -825,7 +831,20 @@ describe('buildScript', () => {
     expect(buildScript('ls', { cwd: '/my dir' })).toBe(`cd '/my dir' && { ls\n}`);
     expect(buildScript('sleep 1', { background: true })).toBe(`nohup bash -c 'sleep 1' > /dev/null 2>&1 &`);
     expect(() => buildScript('x', { env: { 'A;rm': '1' } })).toThrow(/Invalid environment variable name/);
-    expect(buildScript('sleep 1', { background: true }, true)).toBe(`nohup bash -c 'sudo -n -H env "PATH=$PATH" bash -c '\\''sleep 1'\\''' > /dev/null 2>&1 &`);
+    expect(buildScript('sleep 1', { background: true }, true)).toMatch(/^nohup bash -c 'p=\$PATH; .*sudo -n -H env "PATH=\$p" bash -c '\\''sleep 1'\\''' > \/dev\/null 2>&1 &$/);
+  });
+
+  it('adds the sbin directories to PATH for root commands, once', () => {
+    // A stand-in sudo that drops its flags and runs the command.
+    const dir = mkdtempSync(join(tmpdir(), 'csdk-sudo-'));
+    try {
+      writeFileSync(join(dir, 'sudo'), '#!/bin/sh\nshift 2\nexec "$@"\n', { mode: 0o755 });
+      const run = (path: string) => execFileSync('/bin/bash', ['-c', buildScript('echo "$PATH"', {}, true)], { env: { PATH: path } }).toString().trim();
+      expect(run(`${dir}:/usr/bin:/bin`)).toBe(`${dir}:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin`);
+      expect(run(`${dir}:/usr/sbin:/usr/bin`)).toBe(`${dir}:/usr/sbin:/usr/bin:/usr/local/sbin:/sbin`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

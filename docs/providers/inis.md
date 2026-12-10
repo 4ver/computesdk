@@ -96,7 +96,7 @@ Without a size, a session uses the account default (1 vCPU / 2 GiB). `sizeClass`
 
 ## Commands, files and ports
 
-- **Commands** - `runCommand` runs in a bash login shell. A timed-out command exits with code 124. With `runAsRoot: true`, commands run as root through sudo, with the sandbox user's PATH and working directory and root's HOME (`/root`).
+- **Commands** - `runCommand` runs in a bash login shell. A timed-out command exits with code 124. With `runAsRoot: true`, commands run as root through sudo, with the sandbox user's PATH plus the sbin directories, its working directory and root's HOME (`/root`).
 - **Root-owned files** - Files that root commands create are owned by root. With `runAsRoot`, file calls the API cannot complete on them go through sudo.
 - **Streaming** - `onStdout` and `onStderr` stream from the exec API.
 - **Processes** - `startProcess` runs the process in the session's shell and tracks it through ComputeSDK's shell process layer.
