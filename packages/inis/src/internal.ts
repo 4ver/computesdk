@@ -321,13 +321,17 @@ export async function readFileStream(client: Client, sessionId: string, path: st
       const first = await firstPart;
       return (await readRest(reader, [first.head, ...first.spill])).toString('utf8');
     }
-    const [first, rest] = await Promise.all([
-      firstPart,
-      Promise.all(names.map(async (name) => Buffer.from(await (await getStream(client, sessionId, name, partBytes)).arrayBuffer()))),
-    ]);
+    const parts = await Promise.allSettled(names.map(async (name) => Buffer.from(await (await getStream(client, sessionId, name, partBytes)).arrayBuffer())));
+    const first = await firstPart;
+    const rest = parts.flatMap((p) => (p.status === 'fulfilled' ? [p.value] : []));
     const all = Buffer.concat([first.head, ...rest]);
-    if (all.length !== length) throw new Error(`read of ${path} came back short (${all.length} of ${length} bytes)`);
-    return all.toString('utf8');
+    if (rest.length === parts.length && all.length === length) return all.toString('utf8');
+    // A part failed: read the rest of the first stream, or failing that, the whole file again.
+    try {
+      return (await readRest(reader, [first.head, ...first.spill])).toString('utf8');
+    } catch {
+      return Buffer.from(await (await getStream(client, sessionId, path, length)).arrayBuffer()).toString('utf8');
+    }
   } finally {
     await reader.cancel().catch(() => {});
     await split;

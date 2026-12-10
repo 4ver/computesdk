@@ -637,6 +637,18 @@ describe('filesystem', () => {
     expect([...store.keys()]).toEqual(['/workspace/big.txt']);
   });
 
+  it('falls back to one stream when a part fails to read', async () => {
+    const content = large();
+    store.set('/workspace/big.txt', Buffer.from(content));
+    const sb = await provider().sandbox.create();
+    const inner = responder;
+    responder = (c) => (c.method === 'GET' && decodeURIComponent(c.path).includes('.csdk-') && c.path.endsWith('001')
+      ? { status: 502, body: { error: 'bad gateway' } }
+      : inner(c));
+    expect((await sb.filesystem.readFile('big.txt')) === content).toBe(true);
+    expect([...store.keys()]).toEqual(['/workspace/big.txt']);
+  });
+
   it('reads a large file through one stream when the session cannot split it', async () => {
     splitFails = true;
     const content = large();
