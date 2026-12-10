@@ -754,6 +754,14 @@ describe('template import', () => {
     expect(lists()).toBe(3);
   });
 
+  it('keeps waiting through a failed poll', async () => {
+    importing([{ status: 'building' }, { status: 'ready' }]);
+    const inner = responder;
+    let failures = 0;
+    responder = (c) => (c.method === 'GET' && c.path === '/v1/templates' && failures++ < 2 ? { status: 503, body: { error: 'unavailable' } } : inner(c));
+    expect(await provider().template.create({ name: 'img', image: 'node:22' })).toMatchObject({ status: 'ready' });
+  });
+
   it('throws the build error of a failed import', async () => {
     importing([{ status: 'building' }, { status: 'failed', build_error: 'manifest unknown' }]);
     await expect(provider().template.create({ name: 'img', image: 'nope:1' })).rejects.toThrow(/img failed to import: manifest unknown/);

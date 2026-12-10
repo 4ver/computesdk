@@ -506,7 +506,17 @@ export async function waitForImport(client: Client, template: TemplateInfo): Pro
       throw new Error(`inis.run template ${current.name} is still ${current.status} after ${Math.round(IMPORT_WAIT.timeoutMs / 60_000)} minutes; it keeps building, check template.list()`);
     }
     await new Promise((resolve) => setTimeout(resolve, IMPORT_WAIT.intervalMs));
-    const found = (await client.templates.list()).find((t) => t.name === template.name);
+    let templates: TemplateInfo[];
+    try {
+      templates = await client.templates.list();
+    } catch (error) {
+      // A blip in the poll is not a failed import: retry until the deadline.
+      const status = statusOf(error);
+      const retryable = (error as { retryable?: unknown })?.retryable === true || status === undefined || status >= 500 || status === 429;
+      if (retryable && Date.now() < deadline) continue;
+      throw error;
+    }
+    const found = templates.find((t) => t.name === template.name);
     if (!found) throw new Error(`inis.run template ${template.name} disappeared while importing`);
     current = found;
   }
