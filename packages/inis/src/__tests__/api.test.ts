@@ -1,17 +1,18 @@
 /**
  * Request mapping against a local HTTP server: no API key is used and no VM boots.
  */
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inis } from '../index';
 import { buildScript } from '../internal';
 
-interface Call { method: string; path: string; body?: Record<string, unknown> & { command?: string[]; name?: string; timeout_ms?: number }; auth?: string; idempotencyKey?: string }
+interface Call { method: string; path: string; body?: Record<string, unknown> & { command?: string[]; name?: string; timeout_ms?: number }; rawBody: Buffer; auth?: string; idempotencyKey?: string }
 
 let calls: Call[];
-/** `raw` is sent as-is (for server-sent events); `delayMs` holds the answer back; `hold` never ends the response. */
-interface Reply { status: number; body?: unknown; raw?: string; contentType?: string; delayMs?: number; hold?: boolean }
+/** `raw` is sent as-is (for server-sent events or file bytes); `delayMs` holds the answer back; `hold` never ends the response. */
+interface Reply { status: number; body?: unknown; raw?: string | Buffer; contentType?: string; delayMs?: number; hold?: boolean }
 /** Responses sent with `hold`, and whether the client has closed each one. */
 let held: { closed: boolean }[] = [];
 let responder: (c: Call) => Reply;
@@ -20,9 +21,11 @@ let baseUrl: string;
 
 beforeAll(async () => {
   server = http.createServer(async (req, res) => {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
-    const c: Call = { method: req.method ?? 'GET', path: req.url ?? '', body: raw ? JSON.parse(raw) : undefined, auth: req.headers.authorization, idempotencyKey: req.headers['idempotency-key'] as string | undefined };
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const rawBody = Buffer.concat(chunks);
+    const json = rawBody.length > 0 && !String(req.headers['content-type'] ?? '').includes('octet-stream');
+    const c: Call = { method: req.method ?? 'GET', path: req.url ?? '', body: json ? JSON.parse(rawBody.toString('utf8')) : undefined, rawBody, auth: req.headers.authorization, idempotencyKey: req.headers['idempotency-key'] as string | undefined };
     calls.push(c);
     const r = responder(c);
     if (r.delayMs) await new Promise((resolve) => setTimeout(resolve, r.delayMs));
@@ -365,37 +368,114 @@ describe('getUrl', () => {
 });
 
 describe('filesystem', () => {
-  function files(read: Reply) {
+  /** A fake file API: files by path, plus errors forced per path. */
+  let store: Map<string, Buffer>;
+  let refuse: Map<string, Reply>;
+  let streamSha: string | undefined;
+
+  beforeEach(() => {
+    store = new Map();
+    refuse = new Map();
+    streamSha = undefined;
     responder = (c) => {
       if (c.method === 'POST' && c.path === '/v1/sessions') return { status: 200, body: live };
-      if (c.path.startsWith('/v1/sessions/s_1/files')) return c.method === 'GET' ? read : { status: 204 };
-      if (c.path === '/v1/sessions/s_1/exec') return { status: 200, body: { stdout: 'from shell', stderr: '', exit_code: 0 } };
-      return { status: 200, body: live };
+      // The shell file layer reads files as base64.
+      if (c.path === '/v1/sessions/s_1/exec') return { status: 200, body: { stdout: b64('from shell'), stderr: '', exit_code: 0 } };
+      const url = new URL(c.path, 'http://x');
+      if (!url.pathname.startsWith('/v1/sessions/s_1/files')) return { status: 200, body: live };
+      const path = url.searchParams.get('path') ?? (c.body?.path as string | undefined) ?? '';
+      if (!path.startsWith('/workspace')) return { status: 400, body: { error: 'path must be under /workspace', code: 'bad_request' } };
+      const refused = refuse.get(path);
+      if (refused) return refused;
+      if (url.pathname.endsWith('/files/stream') && c.method === 'PUT') {
+        store.set(path, c.rawBody);
+        return { status: 200, body: { path, bytes: c.rawBody.length, sha256: streamSha ?? createHash('sha256').update(c.rawBody).digest('hex') } };
+      }
+      if (url.pathname.endsWith('/files/stream') && c.method === 'GET') {
+        const file = store.get(path);
+        return file ? { status: 200, raw: file, contentType: 'application/octet-stream' } : { status: 404, body: { error: 'no such file', code: 'not_found' } };
+      }
+      if (c.method === 'PUT') {
+        if (c.rawBody.length > 8392704) return { status: 400, body: { error: 'request body exceeds 8392704 bytes', code: 'payload_too_large' } };
+        store.set(path, Buffer.from(String(c.body!.content)));
+        return { status: 200, body: { ok: true } };
+      }
+      if (c.method === 'GET') {
+        const file = store.get(path);
+        if (file && file.length > 4 * 1024 * 1024) return { status: 400, body: { error: 'file exceeds 4194304 bytes', code: 'payload_too_large' } };
+        return file ? { status: 200, body: { content: file.toString('utf8') } } : { status: 404, body: { error: 'no such file', code: 'not_found' } };
+      }
+      return { status: 200, body: { ok: true } };
     };
-  }
+  });
+
+  const execs = () => calls.filter((c) => c.path.endsWith('/exec'));
 
   it('uses the file API under /workspace and the shell elsewhere', async () => {
-    files({ status: 200, body: { content: 'hi' } });
     const sb = await provider().sandbox.create();
+    await sb.filesystem.writeFile('/workspace/a.txt', 'hi');
+    expect(calls.at(-1)).toMatchObject({ method: 'PUT', path: '/v1/sessions/s_1/files', body: { path: '/workspace/a.txt', content: 'hi' } });
     expect(await sb.filesystem.readFile('/workspace/a.txt')).toBe('hi');
-    expect(calls.at(-1)).toMatchObject({ method: 'GET', path: '/v1/sessions/s_1/files?path=%2Fworkspace%2Fa.txt&op=read' });
-    await sb.filesystem.writeFile('notes.txt', 'x');
-    expect(calls.at(-1)).toMatchObject({ method: 'PUT', path: '/v1/sessions/s_1/files', body: { path: 'notes.txt', content: 'x' } });
+    expect(calls.at(-1)).toMatchObject({ method: 'GET', path: '/v1/sessions/s_1/files/stream?path=%2Fworkspace%2Fa.txt' });
     calls = [];
-    await sb.filesystem.readFile('/etc/hostname');
+    expect(await sb.filesystem.readFile('/etc/hostname')).toBe('from shell');
     expect(calls.some((c) => c.path.includes('/files'))).toBe(false);
-    const exec = calls.find((c) => c.path.endsWith('/exec'))!;
-    expect(exec.body!.command![2]).toContain('/etc/hostname');
+    expect(execs()[0].body!.command![2]).toContain('/etc/hostname');
+  });
+
+  it('resolves relative paths against /workspace', async () => {
+    const sb = await provider().sandbox.create();
+    await sb.filesystem.mkdir('data');
+    expect(calls.at(-1)).toMatchObject({ method: 'POST', path: '/v1/sessions/s_1/files/mkdir', body: { path: '/workspace/data' } });
+    await sb.filesystem.writeFile('data/notes.txt', 'x');
+    expect(calls.at(-1)!.body).toMatchObject({ path: '/workspace/data/notes.txt' });
+    expect(await sb.filesystem.readFile('./data/../data/notes.txt')).toBe('x');
+    await sb.filesystem.remove('data/notes.txt');
+    expect(calls.at(-1)).toMatchObject({ method: 'DELETE', path: '/v1/sessions/s_1/files?path=%2Fworkspace%2Fdata%2Fnotes.txt&recursive=true' });
+    await sb.filesystem.exists('data');
+    expect(execs().at(-1)!.body!.command![2]).toContain('/workspace/data');
+  });
+
+  it('falls back to the shell for a path the file API will not serve', async () => {
+    refuse.set('/workspace/link', { status: 400, body: { error: 'symlinks not allowed', code: 'bad_request' } });
+    const sb = await provider().sandbox.create();
+    expect(await sb.filesystem.readFile('/workspace/link')).toBe('from shell');
+    expect(execs()[0].body!.command![2]).toContain('/workspace/link');
+  });
+
+  it('does not fall back to the shell on other 400s', async () => {
+    refuse.set('/workspace/bad', { status: 400, body: { error: 'invalid path', code: 'bad_request' } });
+    const sb = await provider().sandbox.create();
+    await expect(sb.filesystem.readFile('/workspace/bad')).rejects.toThrow(/Failed to read \/workspace\/bad: 400: invalid path/);
+    expect(execs()).toHaveLength(0);
+  });
+
+  it('round-trips a 16 MiB file byte for byte through the streaming endpoint', async () => {
+    const sb = await provider().sandbox.create();
+    const unit = 'héllo wörld ✓ "quoted"\n\\ \u0000\t';
+    const content = unit.repeat(Math.ceil((16 * 1024 * 1024) / Buffer.byteLength(unit)));
+    await sb.filesystem.writeFile('big.txt', content);
+    const put = calls.at(-1)!;
+    expect(put).toMatchObject({ method: 'PUT', path: '/v1/sessions/s_1/files/stream?path=%2Fworkspace%2Fbig.txt' });
+    expect(put.rawBody.equals(Buffer.from(content, 'utf8'))).toBe(true);
+    const back = await sb.filesystem.readFile('big.txt');
+    expect(back.length).toBe(content.length);
+    expect(back === content).toBe(true);
+  });
+
+  it('fails a streamed write that did not arrive intact', async () => {
+    streamSha = 'not-the-hash';
+    const sb = await provider().sandbox.create();
+    await expect(sb.filesystem.writeFile('big.txt', 'x'.repeat(5 * 1024 * 1024))).rejects.toThrow(/did not arrive intact/);
   });
 
   it('reports a 404 as file not found', async () => {
-    files({ status: 404, body: { error: 'no such file', code: 'not_found' } });
     const sb = await provider().sandbox.create();
     await expect(sb.filesystem.readFile('/workspace/missing')).rejects.toThrow(/^File not found: \/workspace\/missing/);
   });
 
   it('does not call other read errors file not found', async () => {
-    files({ status: 500, body: { error: 'disk on fire' } });
+    refuse.set('/workspace/a.txt', { status: 500, body: { error: 'disk on fire' } });
     const sb = await provider().sandbox.create();
     const error = await sb.filesystem.readFile('/workspace/a.txt').catch((e: Error) => e);
     expect(String(error)).toMatch(/Failed to read \/workspace\/a\.txt: 500: disk on fire/);

@@ -28,7 +28,12 @@ import {
   decode,
   fail,
   inWorkspace,
+  JSON_WRITE_LIMIT_BYTES,
   message,
+  notServedByFileApi,
+  readFileStream,
+  resolvePath,
+  writeFileStream,
   commandTimeoutOf,
   execEvents,
   REQUEST_TIMEOUT_MARGIN_MS,
@@ -164,6 +169,12 @@ async function streamCommand(instance: InisInstance, command: string, options: R
     controller.abort();
   }
   throw new Error('inis.run command stream ended without an exit status');
+}
+
+type Run = (instance: InisInstance, command: string, options?: RunCommandOptions) => Promise<CommandResult>;
+
+function shellFs(instance: InisInstance, run: Run): ShellFileSystem {
+  return new ShellFileSystem((c, o) => run(instance, c, o));
 }
 
 /** Whether a failed create POST may still have made a session: a timeout, a network error or a 5xx, never a 4xx. */
@@ -382,36 +393,64 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
       // `timeout` on create sets a lifetime of up to 24 hours; a longer one sets none.
       lifetime: {},
 
+      // Paths resolve against /workspace. Under it, the native file API serves
+      // them; elsewhere, or where the API refuses a path it does not serve
+      // (a symlink), the shell does.
       filesystem: {
-        readFile: async (instance, path, run) => {
-          if (!inWorkspace(path)) return new ShellFileSystem((c, o) => run(instance, c, o)).readFile(path);
+        readFile: async (instance, rawPath, run) => {
+          const path = resolvePath(rawPath);
+          const shell = () => shellFs(instance, run).readFile(path);
+          if (!inWorkspace(path)) return shell();
           try {
-            return await instance.session.readFile(path);
+            return await readFileStream(instance.client, instance.session.sessionId, path);
           } catch (error) {
+            if (notServedByFileApi(error)) return shell();
             if (statusOf(error) === 404) throw new Error(`File not found: ${path} (${message(error)})`);
             fail(`Failed to read ${path}`, error);
           }
         },
-        writeFile: async (instance, path, content, run) => {
-          if (!inWorkspace(path)) return new ShellFileSystem((c, o) => run(instance, c, o)).writeFile(path, content);
-          await instance.session.writeFile(path, content);
+        writeFile: async (instance, rawPath, content, run) => {
+          const path = resolvePath(rawPath);
+          const shell = () => shellFs(instance, run).writeFile(path, content);
+          if (!inWorkspace(path)) return shell();
+          try {
+            if (Buffer.byteLength(JSON.stringify({ path, content })) <= JSON_WRITE_LIMIT_BYTES) {
+              await instance.session.writeFile(path, content);
+            } else {
+              await writeFileStream(instance.client, instance.session.sessionId, path, content);
+            }
+          } catch (error) {
+            if (notServedByFileApi(error)) return shell();
+            fail(`Failed to write ${path}`, error);
+          }
         },
-        mkdir: async (instance, path, run) => {
-          if (!inWorkspace(path)) return new ShellFileSystem((c, o) => run(instance, c, o)).mkdir(path);
-          await instance.session.mkdir(path);
+        mkdir: async (instance, rawPath, run) => {
+          const path = resolvePath(rawPath);
+          const shell = () => shellFs(instance, run).mkdir(path);
+          if (!inWorkspace(path)) return shell();
+          try {
+            await instance.session.mkdir(path);
+          } catch (error) {
+            if (notServedByFileApi(error)) return shell();
+            fail(`Failed to create ${path}`, error);
+          }
         },
         readdir: async (instance, path, run): Promise<FileEntry[]> => {
-          return new ShellFileSystem((c, o) => run(instance, c, o)).readdir(path);
+          return shellFs(instance, run).readdir(resolvePath(path));
         },
         exists: async (instance, path, run) => {
-          return new ShellFileSystem((c, o) => run(instance, c, o)).exists(path);
+          return shellFs(instance, run).exists(resolvePath(path));
         },
-        remove: async (instance, path, run) => {
-          if (!inWorkspace(path)) return new ShellFileSystem((c, o) => run(instance, c, o)).remove(path);
+        remove: async (instance, rawPath, run) => {
+          const path = resolvePath(rawPath);
+          const shell = () => shellFs(instance, run).remove(path);
+          if (!inWorkspace(path)) return shell();
           try {
             await instance.session.remove(path, { recursive: true });
           } catch (error) {
-            if (statusOf(error) !== 404) throw error;
+            if (statusOf(error) === 404) return;
+            if (notServedByFileApi(error)) return shell();
+            fail(`Failed to remove ${path}`, error);
           }
         },
       },

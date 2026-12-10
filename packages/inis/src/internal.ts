@@ -3,6 +3,8 @@
  * the unit tests import them from here.
  */
 
+import { createHash } from 'node:crypto';
+import { posix } from 'node:path';
 import { Client, InisError, Session } from '@inis-run/sdk';
 import type { SessionInfo } from '@inis-run/sdk';
 import type { CreateInstanceOptions, RunCommandOptions, Volume, VolumeMount } from 'computesdk';
@@ -87,17 +89,7 @@ export async function* execEvents(
     body: JSON.stringify({ command: ['bash', '-lc', script], timeout_ms: timeoutMs }),
     signal,
   });
-  if (!resp.ok || !resp.body) {
-    const text = await resp.text();
-    let error: string | undefined;
-    let code: string | undefined;
-    try {
-      const body = JSON.parse(text) as { error?: unknown; code?: unknown };
-      if (typeof body.error === 'string') error = body.error;
-      if (typeof body.code === 'string') code = body.code;
-    } catch { /* not JSON */ }
-    throw new InisError(`${resp.status}: ${error || text || `HTTP ${resp.status}`}`, { status: resp.status, code: code ?? 'error' });
-  }
+  if (!resp.ok || !resp.body) throw await errorOf(resp);
   const reader = resp.body.getReader();
   const lines = new TextDecoder();
   // Output arrives base64-encoded; one decoder per stream keeps a character split across chunks whole.
@@ -195,9 +187,82 @@ export function quote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The native file API serves /workspace only; other paths go through the shell. */
+/** The session's working directory, which relative paths resolve against. */
+export const WORKSPACE = '/workspace';
+
+/** An absolute, normalized path: a relative one resolves against /workspace. */
+export function resolvePath(path: string): string {
+  return posix.resolve(WORKSPACE, path);
+}
+
+/** The native file API serves /workspace only; other paths go through the shell. Takes a resolved path. */
 export function inWorkspace(path: string): boolean {
-  return path === '/workspace' || path.startsWith('/workspace/') || !path.startsWith('/');
+  return path === WORKSPACE || path.startsWith(`${WORKSPACE}/`);
+}
+
+/**
+ * A 400 for a path the native file API will not serve but the shell can: a
+ * path through a symlink, or one that resolves outside /workspace. Any other
+ * error is real and is reported, not retried.
+ */
+export function notServedByFileApi(error: unknown): boolean {
+  return statusOf(error) === 400 && /symlinks? (are )?not allowed|must be under \/workspace/i.test(message(error));
+}
+
+/** Larger JSON writes go through the streaming endpoint (PUT .../files takes at most 8 MiB per request). */
+export const JSON_WRITE_LIMIT_BYTES = 4 * 1024 * 1024;
+
+/** The InisError for a failed response, as the SDK builds it. */
+async function errorOf(resp: Response): Promise<InisError> {
+  const text = await resp.text();
+  let error: string | undefined;
+  let code: string | undefined;
+  try {
+    const body = JSON.parse(text) as { error?: unknown; code?: unknown };
+    if (typeof body.error === 'string') error = body.error;
+    if (typeof body.code === 'string') code = body.code;
+  } catch { /* not JSON */ }
+  return new InisError(`${resp.status}: ${error || text || `HTTP ${resp.status}`}`, { status: resp.status, code: code ?? 'error' });
+}
+
+/** Transfer time allowed for a file: the request timeout plus a second per MiB. */
+function transferTimeoutMs(client: Client, bytes: number): number {
+  return client.timeoutMs + Math.ceil(bytes / (1024 * 1024)) * 1000;
+}
+
+/**
+ * GET /v1/sessions/{id}/files/stream: the whole file as raw bytes. Unlike
+ * `op=read` it has no 4 MiB cap.
+ */
+export async function readFileStream(client: Client, sessionId: string, path: string): Promise<string> {
+  const params = new URLSearchParams({ path });
+  const resp = await fetch(`${client.baseUrl}/v1/sessions/${sessionId}/files/stream?${params}`, {
+    headers: { Authorization: `Bearer ${client.token}` },
+    signal: AbortSignal.timeout(transferTimeoutMs(client, 128 * 1024 * 1024)),
+  });
+  if (!resp.ok) throw await errorOf(resp);
+  return Buffer.from(await resp.arrayBuffer()).toString('utf8');
+}
+
+/**
+ * PUT /v1/sessions/{id}/files/stream: raw bytes, with no 8 MiB body cap.
+ * Checks the server's byte count and sha256 against what was sent.
+ */
+export async function writeFileStream(client: Client, sessionId: string, path: string, content: string): Promise<void> {
+  const bytes = Buffer.from(content, 'utf8');
+  const params = new URLSearchParams({ path });
+  const resp = await fetch(`${client.baseUrl}/v1/sessions/${sessionId}/files/stream?${params}`, {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${client.token}`, 'Content-Type': 'application/octet-stream' },
+    body: bytes,
+    signal: AbortSignal.timeout(transferTimeoutMs(client, bytes.length)),
+  });
+  if (!resp.ok) throw await errorOf(resp);
+  const data = (await resp.json()) as { bytes?: unknown; sha256?: unknown };
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  if (Number(data.bytes) !== bytes.length || (data.sha256 !== undefined && data.sha256 !== sha256)) {
+    throw new Error(`upload of ${path} did not arrive intact (sent ${bytes.length} bytes, server has ${String(data.bytes)})`);
+  }
 }
 
 function suffix(): string {
