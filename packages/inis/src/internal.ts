@@ -402,8 +402,10 @@ export function buildScript(command: string, options?: RunCommandOptions, asRoot
     script = `${vars.map(([k, v]) => `export ${k}=${quote(v)}`).join('; ')}; ${script}`;
   }
   if (options?.cwd) script = `cd ${quote(options.cwd)} && { ${script}\n}`;
-  // sudo keeps the working directory; -H gives root its own HOME.
-  if (asRoot) script = `sudo -n -H bash -lc ${quote(script)}`;
+  // As root: the working directory and the sandbox user's PATH are kept;
+  // HOME is root's (/root), as in a root shell. No login shell, so root's
+  // profile does not reset PATH.
+  if (asRoot) script = `sudo -n -H env "PATH=$PATH" bash -c ${quote(script)}`;
   if (options?.background) script = `nohup bash -c ${quote(script)} > /dev/null 2>&1 &`;
   return script;
 }

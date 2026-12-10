@@ -262,12 +262,12 @@ describe('runCommand', () => {
     const sb = await provider({ runAsRoot: true }).sandbox.create();
     await sb.runCommand('id -u', { cwd: '/tmp' });
     const exec = calls.find((c) => c.path.endsWith('/exec'))!;
-    expect(exec.body!.command).toEqual(['bash', '-lc', `sudo -n -H bash -lc 'cd '\\''/tmp'\\'' && { id -u\n}'`]);
+    expect(exec.body!.command).toEqual(['bash', '-lc', `sudo -n -H env "PATH=$PATH" bash -c 'cd '\\''/tmp'\\'' && { id -u\n}'`]);
     sessionThenStream(sse([['exit', '{"exit_code":0}']]));
     calls = [];
     const streamed = await provider({ runAsRoot: true }).sandbox.create();
     await streamed.runCommand('id -u', { onStdout: () => {} });
-    expect(calls.find((c) => c.path.includes('/exec'))!.body!.command).toEqual(['bash', '-lc', `sudo -n -H bash -lc 'id -u'`]);
+    expect(calls.find((c) => c.path.includes('/exec'))!.body!.command).toEqual(['bash', '-lc', `sudo -n -H env "PATH=$PATH" bash -c 'id -u'`]);
   });
 
   it('runs commands as the sandbox user by default', async () => {
@@ -686,7 +686,7 @@ describe('buildScript', () => {
     expect(buildScript('ls', { cwd: '/my dir' })).toBe(`cd '/my dir' && { ls\n}`);
     expect(buildScript('sleep 1', { background: true })).toBe(`nohup bash -c 'sleep 1' > /dev/null 2>&1 &`);
     expect(() => buildScript('x', { env: { 'A;rm': '1' } })).toThrow(/Invalid environment variable name/);
-    expect(buildScript('sleep 1', { background: true }, true)).toBe(`nohup bash -c 'sudo -n -H bash -lc '\\''sleep 1'\\''' > /dev/null 2>&1 &`);
+    expect(buildScript('sleep 1', { background: true }, true)).toBe(`nohup bash -c 'sudo -n -H env "PATH=$PATH" bash -c '\\''sleep 1'\\''' > /dev/null 2>&1 &`);
   });
 });
 
