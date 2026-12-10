@@ -73,6 +73,8 @@ interface InisConfig {
   egressPolicy?: { mode?: 'allow' | 'deny'; allow?: string[] };
   /** Timeout for commands run without one, in ms (default 30000, at most 3600000) */
   commandTimeoutMs?: number;
+  /** Run commands as root through sudo (default false) */
+  runAsRoot?: boolean;
 }
 ```
 
@@ -94,7 +96,7 @@ Without a size, a session uses the account default (1 vCPU / 2 GiB). `sizeClass`
 
 ## Commands, files and ports
 
-- **Commands** - `runCommand` runs in a bash login shell. A timed-out command exits with code 124.
+- **Commands** - `runCommand` runs in a bash login shell. A timed-out command exits with code 124. With `runAsRoot: true`, commands run as root through sudo.
 - **Streaming** - `onStdout` and `onStderr` stream from the exec API.
 - **Processes** - `startProcess` runs the process in the session's shell and tracks it through ComputeSDK's shell process layer.
 - **Filesystem** - Relative paths resolve against `/workspace`. Paths under it use inis.run's file API, large files through its streaming endpoint. Other paths, symlinks and directory listings go through the shell.

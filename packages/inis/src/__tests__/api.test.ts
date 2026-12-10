@@ -243,6 +243,26 @@ describe('runCommand', () => {
     expect(exec.body!.cwd).toBeUndefined();
   });
 
+  it('runs commands as root through sudo with runAsRoot, streamed or not', async () => {
+    sessionThenExec();
+    const sb = await provider({ runAsRoot: true }).sandbox.create();
+    await sb.runCommand('id -u', { cwd: '/tmp' });
+    const exec = calls.find((c) => c.path.endsWith('/exec'))!;
+    expect(exec.body!.command).toEqual(['bash', '-lc', `sudo -n -H bash -lc 'cd '\\''/tmp'\\'' && { id -u\n}'`]);
+    sessionThenStream(sse([['exit', '{"exit_code":0}']]));
+    calls = [];
+    const streamed = await provider({ runAsRoot: true }).sandbox.create();
+    await streamed.runCommand('id -u', { onStdout: () => {} });
+    expect(calls.find((c) => c.path.includes('/exec'))!.body!.command).toEqual(['bash', '-lc', `sudo -n -H bash -lc 'id -u'`]);
+  });
+
+  it('runs commands as the sandbox user by default', async () => {
+    sessionThenExec();
+    const sb = await provider().sandbox.create();
+    await sb.runCommand('id -u');
+    expect(calls.find((c) => c.path.endsWith('/exec'))!.body!.command).toEqual(['bash', '-lc', 'id -u']);
+  });
+
   it('reports the lifetime set at create', async () => {
     responder = (c) => c.method === 'POST' ? { status: 200, body: live } : { status: 200, body: { ...live, max_lifetime_ms: 600_000 } };
     const sb = await provider().sandbox.create({ timeout: 600_000 });
@@ -533,6 +553,7 @@ describe('buildScript', () => {
     expect(buildScript('ls', { cwd: '/my dir' })).toBe(`cd '/my dir' && { ls\n}`);
     expect(buildScript('sleep 1', { background: true })).toBe(`nohup bash -c 'sleep 1' > /dev/null 2>&1 &`);
     expect(() => buildScript('x', { env: { 'A;rm': '1' } })).toThrow(/Invalid environment variable name/);
+    expect(buildScript('sleep 1', { background: true }, true)).toBe(`nohup bash -c 'sudo -n -H bash -lc '\\''sleep 1'\\''' > /dev/null 2>&1 &`);
   });
 });
 

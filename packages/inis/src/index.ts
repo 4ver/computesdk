@@ -57,6 +57,8 @@ export interface InisInstance {
   info?: SessionInfo;
   /** Timeout for a command run without one (`InisConfig.commandTimeoutMs`). */
   commandTimeoutMs: number;
+  /** Commands run as root through sudo (`InisConfig.runAsRoot`). */
+  runAsRoot?: boolean;
 }
 
 /** A checkpoint: a retained save-point of a live session, memory included. */
@@ -163,7 +165,7 @@ function handleFor(instance: InisInstance, timeout: number): Session {
  */
 async function runCommand(instance: InisInstance, command: string, options?: RunCommandOptions): Promise<CommandResult> {
   const started = Date.now();
-  const script = buildScript(command, options);
+  const script = buildScript(command, options, instance.runAsRoot);
   const timeout = timeoutOf(options?.timeout, instance.commandTimeoutMs);
   try {
     const result = await handleFor(instance, timeout).exec(script, { timeoutMs: timeout });
@@ -182,7 +184,7 @@ async function runCommand(instance: InisInstance, command: string, options?: Run
 async function streamCommand(instance: InisInstance, command: string, options: RunCommandOptions): Promise<CommandResult> {
   if (options.background) return runCommand(instance, command, options);
   const started = Date.now();
-  const script = buildScript(command, options);
+  const script = buildScript(command, options, instance.runAsRoot);
   const timeout = timeoutOf(options.timeout, instance.commandTimeoutMs);
   const limit = timeout + REQUEST_TIMEOUT_MARGIN_MS;
   let stdout = '';
@@ -232,7 +234,7 @@ function mayHaveCreated(error: unknown): boolean {
 }
 
 function wrap(config: InisConfig, client: Client, session: Session, info?: SessionInfo) {
-  const instance: InisInstance = { session, client, info, commandTimeoutMs: commandTimeoutOf(config) };
+  const instance: InisInstance = { session, client, info, commandTimeoutMs: commandTimeoutOf(config), runAsRoot: config.runAsRoot === true };
   return { instance, instanceId: session.sessionId };
 }
 

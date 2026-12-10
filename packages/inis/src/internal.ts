@@ -37,6 +37,11 @@ export interface InisConfig {
   egressPolicy?: EgressPolicy;
   /** Timeout in ms for a command run without one (default 30000, at most 3600000). */
   commandTimeoutMs?: number;
+  /**
+   * Run commands as root through passwordless sudo (default false: they run
+   * as the `sandbox` user). Needs a session that has sudo.
+   */
+  runAsRoot?: boolean;
 }
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
@@ -274,7 +279,7 @@ export function decode(text: string, encoding?: 'base64'): string {
 }
 
 /** The exec API takes no env and only a cwd under /workspace, so both go into the script. */
-export function buildScript(command: string, options?: RunCommandOptions): string {
+export function buildScript(command: string, options?: RunCommandOptions, asRoot = false): string {
   let script = command;
   const vars = Object.entries(options?.env ?? {});
   if (vars.length > 0) {
@@ -284,6 +289,8 @@ export function buildScript(command: string, options?: RunCommandOptions): strin
     script = `${vars.map(([k, v]) => `export ${k}=${quote(v)}`).join('; ')}; ${script}`;
   }
   if (options?.cwd) script = `cd ${quote(options.cwd)} && { ${script}\n}`;
+  // sudo keeps the working directory; -H gives root its own HOME.
+  if (asRoot) script = `sudo -n -H bash -lc ${quote(script)}`;
   if (options?.background) script = `nohup bash -c ${quote(script)} > /dev/null 2>&1 &`;
   return script;
 }
