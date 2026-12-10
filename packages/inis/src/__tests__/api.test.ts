@@ -817,6 +817,25 @@ describe('volume', () => {
     expect(calls[1].body).toEqual({});
   });
 
+  it.each([[1, 1], [1024 ** 3, 1], [1024 ** 3 + 1, 2], [10 * 1024 ** 3, 10]])('sends %i bytes as %i GiB', async (sizeBytes, sizeGb) => {
+    responder = () => ({ status: 200, body: vol });
+    await provider().volume.create({ name: 'n', sizeBytes });
+    expect(calls[0].body).toEqual({ size_gb: sizeGb });
+  });
+
+  it('returns null for a 404 on get and resolves a 404 on delete', async () => {
+    responder = () => ({ status: 404, body: { error: 'not found', code: 'not_found' } });
+    await expect(provider().volume.get('vol_gone')).resolves.toBeNull();
+    await expect(provider().volume.delete('vol_gone')).resolves.toBeUndefined();
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /v1/volumes/vol_gone', 'DELETE /v1/volumes/vol_gone']);
+  });
+
+  it('caps list at limit', async () => {
+    responder = () => ({ status: 200, body: { volumes: [vol, { ...vol, id: 'vol_2' }, { ...vol, id: 'vol_3' }] } });
+    expect((await provider().volume.list({ limit: 2 })).map((v) => v.id)).toEqual(['vol_1', 'vol_2']);
+    expect(await provider().volume.list()).toHaveLength(3);
+  });
+
   it('gets, lists and treats an unknown id as missing', async () => {
     responder = (c) => c.path === '/v1/volumes' ? { status: 200, body: { volumes: [vol, { ...vol, id: 'vol_2' }] } }
       : c.path === '/v1/volumes/vol_1' ? { status: 200, body: vol } : { status: 404, body: { error: 'not found' } };
