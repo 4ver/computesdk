@@ -12,7 +12,7 @@ interface Call { method: string; path: string; body?: Record<string, unknown> & 
 
 let calls: Call[];
 /** `raw` is sent as-is (for server-sent events or file bytes); `delayMs` holds the answer back; `hold` never ends the response. */
-interface Reply { status: number; body?: unknown; raw?: string | Buffer; contentType?: string; delayMs?: number; hold?: boolean }
+interface Reply { status: number; body?: unknown; raw?: string | Buffer; contentType?: string; delayMs?: number; hold?: boolean; cutAt?: number; reset?: boolean }
 /** Responses sent with `hold`, and whether the client has closed each one. */
 let held: { closed: boolean }[] = [];
 let responder: (c: Call) => Reply;
@@ -32,6 +32,15 @@ beforeAll(async () => {
     // Like the real file stream, a whole-file body carries its Content-Length.
     const length = Buffer.isBuffer(r.raw) && !r.hold ? { 'content-length': String(r.raw.length) } : {};
     res.writeHead(r.status, { 'content-type': r.contentType ?? 'application/json', ...length });
+    if (r.reset) {
+      req.socket.destroy();
+      return;
+    }
+    if (r.cutAt !== undefined && Buffer.isBuffer(r.raw)) {
+      // Promise the whole body, send part of it, then drop the connection.
+      res.write(r.raw.subarray(0, r.cutAt), () => res.destroy());
+      return;
+    }
     if (r.hold) {
       const entry = { closed: false };
       held.push(entry);
@@ -682,6 +691,38 @@ describe('filesystem', () => {
       : inner(c));
     expect((await sb.filesystem.readFile('big.txt')) === content).toBe(true);
     expect([...store.keys()]).toEqual(['/workspace/big.txt']);
+  });
+
+  /** GETs of big.txt: the first is cut off after 1 MiB, later ones answer with `later`. */
+  function cutFirstRead(later: (inner: Reply) => Reply) {
+    const inner = responder;
+    let reads = 0;
+    responder = (c) => {
+      const r = inner(c);
+      if (c.method === 'GET' && c.path === '/v1/sessions/s_1/files/stream?path=%2Fworkspace%2Fbig.txt') {
+        return reads++ === 0 ? { ...r, cutAt: 1024 * 1024 } : later(r);
+      }
+      return r;
+    };
+  }
+
+  it('reads the whole file again when the split fails and the first stream is cut short', async () => {
+    splitFails = true;
+    const content = large();
+    store.set('/workspace/big.txt', Buffer.from(content));
+    const sb = await provider().sandbox.create();
+    cutFirstRead((r) => r);
+    expect((await sb.filesystem.readFile('big.txt')) === content).toBe(true);
+  });
+
+  it('fails a fallback read that still comes back short', async () => {
+    const content = large();
+    store.set('/workspace/big.txt', Buffer.from(content));
+    const sb = await provider().sandbox.create();
+    cutFirstRead((r) => ({ ...r, raw: (r.raw as Buffer).subarray(0, 10) }));
+    const inner = responder;
+    responder = (c) => (c.method === 'GET' && decodeURIComponent(c.path).includes('.csdk-') ? { status: 502, body: { error: 'bad gateway' } } : inner(c));
+    await expect(sb.filesystem.readFile('big.txt')).rejects.toThrow(/came back short \(10 of \d+ bytes\)/);
   });
 
   it('reads a large file through one stream when the session cannot split it', async () => {

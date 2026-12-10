@@ -313,25 +313,32 @@ export async function readFileStream(client: Client, sessionId: string, path: st
   const reader = resp.body.getReader();
   const split = sessionScript(client, sessionId,
     `tail -c +${partBytes + 1} -- ${quote(path)} | split -b ${partBytes} -d -a 3 - ${quote(prefix)}`).then(() => true, () => false);
+  /** The whole file again in one stream; it must come back at the length first reported. */
+  const whole = async (): Promise<string> => {
+    const all = Buffer.from(await (await getStream(client, sessionId, path, length)).arrayBuffer());
+    if (all.length !== length) throw new Error(`read of ${path} came back short (${all.length} of ${length} bytes)`);
+    return all.toString('utf8');
+  };
+  /** The rest of the first stream, or, if that fails or comes back short, the whole file again. */
+  const fallback = async (first: { head: Buffer; spill: Buffer[] }): Promise<string> => {
+    try {
+      const all = await readRest(reader, [first.head, ...first.spill]);
+      if (all.length === length) return all.toString('utf8');
+    } catch { /* read it again below */ }
+    return whole();
+  };
   try {
     // The first part streams while the session splits the rest.
     const firstPart = readPrefix(reader, partBytes);
     firstPart.catch(() => {});
-    if (!(await split)) {
-      const first = await firstPart;
-      return (await readRest(reader, [first.head, ...first.spill])).toString('utf8');
-    }
+    if (!(await split)) return await fallback(await firstPart.catch(() => ({ head: Buffer.alloc(0), spill: [] })));
     const parts = await Promise.allSettled(names.map(async (name) => Buffer.from(await (await getStream(client, sessionId, name, partBytes)).arrayBuffer())));
-    const first = await firstPart;
+    const first = await firstPart.catch(() => ({ head: Buffer.alloc(0), spill: [] as Buffer[] }));
     const rest = parts.flatMap((p) => (p.status === 'fulfilled' ? [p.value] : []));
     const all = Buffer.concat([first.head, ...rest]);
     if (rest.length === parts.length && all.length === length) return all.toString('utf8');
-    // A part failed: read the rest of the first stream, or failing that, the whole file again.
-    try {
-      return (await readRest(reader, [first.head, ...first.spill])).toString('utf8');
-    } catch {
-      return Buffer.from(await (await getStream(client, sessionId, path, length)).arrayBuffer()).toString('utf8');
-    }
+    // A part failed or came back short.
+    return await fallback(first);
   } finally {
     await reader.cancel().catch(() => {});
     await split;
