@@ -40,6 +40,8 @@ export interface InisConfig {
 export const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 /** inis.run's own default for a command with no `timeout_ms`. */
 export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+/** Longest `max_lifetime_ms` the API accepts. */
+export const MAX_LIFETIME_MS = 24 * 60 * 60 * 1000;
 /** Longest `timeout_ms` the exec API accepts. */
 export const MAX_COMMAND_TIMEOUT_MS = 60 * 60 * 1000;
 /** Headroom over a command's own timeout, so the HTTP request outlives it. */
@@ -254,8 +256,13 @@ export function createOptionsOf(config: InisConfig, options: CreateInstanceOptio
   const template = templateId ?? out.template ?? config.template;
   if (template) out.template = template;
 
-  // ComputeSDK's `timeout` is the instance's lifetime.
-  if (timeout !== undefined && out.maxLifetimeMs === undefined) out.maxLifetimeMs = timeout;
+  // ComputeSDK's `timeout` is the instance's lifetime, and only the caller sets
+  // it (core injects no default). A session never gets a lifetime it was not
+  // asked for: one longer than inis.run's 24-hour cap (or not a positive
+  // number) means none, so the session runs until destroyed.
+  if (out.maxLifetimeMs === undefined && timeout !== undefined && Number.isFinite(timeout) && timeout > 0 && timeout <= MAX_LIFETIME_MS) {
+    out.maxLifetimeMs = timeout;
+  }
 
   if (volumes && volumes.length > 0) {
     const [mount, ...rest] = volumes as VolumeMount[];

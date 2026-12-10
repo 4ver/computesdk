@@ -79,8 +79,6 @@ export interface InisTemplateOptions extends CreateTemplateOptions {
 
 type CheckpointInfo = Awaited<ReturnType<Session['checkpoint']>>;
 
-/** Longest `max_lifetime_ms` the API accepts. */
-const MAX_LIFETIME_MS = 24 * 60 * 60 * 1000;
 /** Checkpoint ids carry this prefix. */
 const CHECKPOINT_PREFIX = 'ckpt_';
 
@@ -380,8 +378,9 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
       },
       pauseCapabilities: { memory: true },
 
-      // No lifetime cap unless asked for one, at most 24 hours.
-      lifetime: { maxMs: MAX_LIFETIME_MS },
+      // No default lifetime and no maximum: a session runs until it is destroyed.
+      // `timeout` on create sets a lifetime of up to 24 hours; a longer one sets none.
+      lifetime: {},
 
       filesystem: {
         readFile: async (instance, path, run) => {
