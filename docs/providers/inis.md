@@ -96,10 +96,11 @@ Without a size, a session uses the account default (1 vCPU / 2 GiB). `sizeClass`
 
 ## Commands, files and ports
 
-- **Commands** - `runCommand` runs in a bash login shell. A timed-out command exits with code 124. With `runAsRoot: true`, commands run as root through sudo.
+- **Commands** - `runCommand` runs in a bash login shell. A timed-out command exits with code 124. With `runAsRoot: true`, commands run as root through sudo, with the sandbox user's PATH and working directory and root's HOME (`/root`).
+- **Root-owned files** - Files that root commands create are owned by root. With `runAsRoot`, file calls the API cannot complete on them go through sudo.
 - **Streaming** - `onStdout` and `onStderr` stream from the exec API.
 - **Processes** - `startProcess` runs the process in the session's shell and tracks it through ComputeSDK's shell process layer.
-- **Filesystem** - Relative paths resolve against `/workspace`. Paths under it use inis.run's file API, large files through its streaming endpoint, and files of 32 MiB or more as four parallel parts. Other paths, symlinks and directory listings go through the shell.
+- **Filesystem** - Relative paths resolve against `/workspace`. Paths under it use inis.run's file API, large files through its streaming endpoint, and files of 32 MiB or more as four parallel parts. Such a write is not atomic and briefly leaves hidden `.csdk-*` part files beside the target. Other paths, symlinks and directory listings go through the shell.
 - **Ports** - `getUrl({ port })` returns a public URL. With `public: false` the URL carries the session's ingress token instead.
 - **Pause** - `pause()` keeps memory and running processes; `resume()` or the next command picks up where they stopped.
 - **Snapshots** - `snapshot.create(id)` checkpoints memory and disk without stopping the session. `create({ snapshotId })` starts a new session from it, processes still running. Delete with `snapshot.delete(id)`.
@@ -123,7 +124,7 @@ const copy = await compute.instances.create({ snapshotId: snapshot.id });
 - **Concurrency** - An account runs up to 10 live sessions at once by default. More fail with `account_concurrency_exceeded`.
 - **Sized sessions** - Sessions created with `sizeClass` (or `vcpus`/`memMb`) share an awake cap, 8 vCPU / 16 GiB by default on a funded account.
 - **Snapshots** - `snapshot.list` needs `{ instanceId }`: checkpoints are listed per session.
-- **Volumes** - A session takes one read-write volume, which is its `/workspace`; another `mountPath` is a bind mount of it (needs sudo). One live session holds a volume at a time. Volumes have ids, not names, and are up to 10 GiB.
+- **Volumes** - A session takes one read-write volume, which is its `/workspace`; another `mountPath` is a bind mount of it (needs sudo). One live session holds a volume at a time. Volumes have ids, not names (`volume.create` ignores `name`), and are up to 10 GiB.
 - **Images** - `create({ image })` is not supported. Import the image as a template first.
 - **Region** - Sessions run in the EU only, so `regionMode: 'only'` with a US `regionClass` fails at create time.
 

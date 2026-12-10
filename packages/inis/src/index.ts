@@ -584,6 +584,7 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
     // Persistent volumes. A session takes one, as its /workspace disk; it
     // outlives the session and attaches to one live or paused session at a time.
     volume: {
+      // inis.run volumes have ids only: `name` is ignored.
       create: async (config, options: CreateVolumeOptions) => {
         const sizeGb = options?.sizeGb ?? (options?.sizeBytes !== undefined ? Math.max(1, Math.ceil(options.sizeBytes / GIB)) : undefined);
         try {
