@@ -210,6 +210,14 @@ describe('runCommand', () => {
     expect(calls.filter((c) => c.path.endsWith('/exec')).map((c) => c.body!.timeout_ms)).toEqual([30_000, 30_000]);
   });
 
+  it('treats a non-finite timeout as the default and caps a long one at 1 hour', async () => {
+    sessionThenExec();
+    const sb = await provider().sandbox.create();
+    await sb.runCommand('x', { timeout: Infinity });
+    await sb.runCommand('x', { timeout: 7_200_000 });
+    expect(calls.filter((c) => c.path.endsWith('/exec')).map((c) => c.body!.timeout_ms)).toEqual([30_000, 3_600_000]);
+  });
+
   it('uses commandTimeoutMs from the config for commands without a timeout', async () => {
     sessionThenExec();
     const sb = await provider({ commandTimeoutMs: 120_000 }).sandbox.create();

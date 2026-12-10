@@ -55,9 +55,10 @@ export function commandTimeoutOf(config: InisConfig): number {
   return ms;
 }
 
-/** A command's timeout: its own when positive, otherwise the default, so the client and the platform agree on it. */
+/** A command's timeout: its own when positive and finite (capped at 1 hour), otherwise the default, so the client and the platform agree on it. */
 export function timeoutOf(timeout: number | undefined, fallback: number): number {
-  return timeout !== undefined && timeout > 0 ? timeout : fallback;
+  if (timeout === undefined || !Number.isFinite(timeout) || timeout <= 0) return fallback;
+  return Math.min(timeout, MAX_COMMAND_TIMEOUT_MS);
 }
 
 /** One event from the exec API's server-sent event stream. */
