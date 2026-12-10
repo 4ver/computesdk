@@ -71,6 +71,8 @@ interface InisConfig {
   requestTimeoutMs?: number;
   /** inis.run's outbound network policy for every session, e.g. { mode: 'deny', allow: ['api.openai.com'] } */
   egressPolicy?: { mode?: 'allow' | 'deny'; allow?: string[] };
+  /** Timeout for commands run without one, in ms (default 30000, at most 3600000) */
+  commandTimeoutMs?: number;
 }
 ```
 
@@ -114,7 +116,7 @@ const copy = await compute.instances.create({ snapshotId: snapshot.id });
 
 ## Limitations
 
-- **Command timeout** - A command stops after 30 seconds unless `timeout` is set, up to 1 hour.
+- **Command timeout** - A command stops after 30 seconds (or `commandTimeoutMs`) unless `timeout` is set, up to 1 hour.
 - **Lifetime** - Sessions run until destroyed, or up to 24 hours if `timeout` is set. A session awake for 24 hours pauses and resumes once, taking a few seconds.
 - **Concurrency** - An account runs up to 10 live sessions at once by default. More fail with `account_concurrency_exceeded`.
 - **Sized sessions** - Sessions created with `sizeClass` (or `vcpus`/`memMb`) share an awake cap, 8 vCPU / 16 GiB by default on a funded account.
