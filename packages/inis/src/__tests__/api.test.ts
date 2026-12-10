@@ -4,12 +4,15 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { buildScript, inis } from '../index';
+import { inis } from '../index';
+import { buildScript } from '../internal';
 
 interface Call { method: string; path: string; body?: Record<string, unknown> & { command?: string[]; name?: string; timeout_ms?: number }; auth?: string; idempotencyKey?: string }
 
 let calls: Call[];
-let responder: (c: Call) => { status: number; body?: unknown };
+/** `raw` is sent as-is (for server-sent events); `delayMs` holds the answer back. */
+interface Reply { status: number; body?: unknown; raw?: string; contentType?: string; delayMs?: number }
+let responder: (c: Call) => Reply;
 let server: http.Server;
 let baseUrl: string;
 
@@ -20,8 +23,9 @@ beforeAll(async () => {
     const c: Call = { method: req.method ?? 'GET', path: req.url ?? '', body: raw ? JSON.parse(raw) : undefined, auth: req.headers.authorization, idempotencyKey: req.headers['idempotency-key'] as string | undefined };
     calls.push(c);
     const r = responder(c);
-    res.writeHead(r.status, { 'content-type': 'application/json' });
-    res.end(r.body === undefined ? '' : JSON.stringify(r.body));
+    if (r.delayMs) await new Promise((resolve) => setTimeout(resolve, r.delayMs));
+    res.writeHead(r.status, { 'content-type': r.contentType ?? 'application/json' });
+    res.end(r.raw ?? (r.body === undefined ? '' : JSON.stringify(r.body)));
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -81,13 +85,41 @@ describe('create', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('starts a session from a checkpoint', async () => {
+  it('starts a session from a checkpoint, forwarding name, labels and lifetime', async () => {
     responder = (c) => c.path === '/v1/checkpoints/ckpt_1/sessions'
       ? { status: 200, body: { session_id: 's_2', state: 'creating' } }
       : c.path === '/v1/sessions/s_2' ? { status: 200, body: { session_id: 's_2', state: 'live' } } : { status: 404, body: {} };
-    const sb = await provider().sandbox.create({ snapshotId: 'ckpt_1' });
+    const sb = await provider().sandbox.create({ snapshotId: 'ckpt_1', name: 'copy', metadata: { team: 'x' }, timeout: 600_000 });
     expect(sb.instanceId).toBe('s_2');
     expect(calls.map((c) => c.method)).toEqual(['POST', 'GET']);
+    expect(calls[0].body).toEqual({ name: 'copy', labels: { team: 'x' }, max_lifetime_ms: 600_000 });
+  });
+
+  it('does not replay a create the API refused with a 4xx', async () => {
+    responder = () => ({ status: 400, body: { error: 'bad template', code: 'invalid_request' } });
+    await expect(provider().sandbox.create({ templateId: 'nope' })).rejects.toThrow(/bad template/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('replays a create that hit a 5xx, to find and destroy what it may have made', async () => {
+    let posts = 0;
+    responder = (c) => {
+      if (c.method === 'POST' && c.path === '/v1/sessions') {
+        posts += 1;
+        return posts === 1 ? { status: 502, body: { error: 'bad gateway' } } : { status: 200, body: { session_id: 's_orphan', state: 'creating' } };
+      }
+      if (c.method === 'DELETE') return { status: 204 };
+      return { status: 404, body: {} };
+    };
+    await expect(provider().sandbox.create()).rejects.toThrow(/Failed to create/);
+    expect(posts).toBe(2);
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === '/v1/sessions/s_orphan')).toBe(true);
+  });
+
+  it('sends inis.run egress policy from the config', async () => {
+    sessionThenExec();
+    await provider({ egressPolicy: { mode: 'deny', allow: ['api.openai.com'] } }).sandbox.create();
+    expect(calls[0].body).toMatchObject({ egress: { mode: 'deny', allow: ['api.openai.com'] } });
   });
 
   it('destroys a session that fails while starting', async () => {
@@ -138,7 +170,7 @@ describe('runCommand', () => {
     const result = await sb.runCommand('pwd', { cwd: '/tmp', env: { GREETING: "it's" } });
     expect(result).toMatchObject({ stdout: 'ok\n', exitCode: 0 });
     const exec = calls.find((c) => c.path.endsWith('/exec'))!;
-    expect(exec.body!.command).toEqual(['bash', '-lc', buildScript('pwd', { cwd: '/tmp', env: { GREETING: "it's" } })]);
+    expect(exec.body!.command).toEqual(['bash', '-lc', `cd '/tmp' && { export GREETING='it'\\''s'; pwd\n}`]);
     expect(exec.body!.cwd).toBeUndefined();
   });
 
@@ -146,6 +178,18 @@ describe('runCommand', () => {
     responder = (c) => c.method === 'POST' ? { status: 200, body: live } : { status: 200, body: { ...live, max_lifetime_ms: 600_000 } };
     const sb = await provider().sandbox.create({ timeout: 600_000 });
     expect((await sb.getInfo()).timeout).toBe(600_000);
+  });
+
+  it('sends the platform default timeout and holds the request open past it', async () => {
+    responder = (c) => {
+      if (c.method === 'POST' && c.path === '/v1/sessions') return { status: 200, body: live };
+      if (c.path === '/v1/sessions/s_1/exec') return { status: 200, body: { stdout: 'slow\n', stderr: '', exit_code: 0 }, delayMs: 400 };
+      return { status: 200, body: live };
+    };
+    // A request timeout shorter than the command: the exec request must still wait for it.
+    const sb = await provider({ requestTimeoutMs: 150 }).sandbox.create();
+    expect(await sb.runCommand('sleep 0.3; echo slow')).toMatchObject({ stdout: 'slow\n', exitCode: 0 });
+    expect(calls.find((c) => c.path.endsWith('/exec'))!.body!.timeout_ms).toBe(30_000);
   });
 
   it('reports a timed-out command as exit code 124', async () => {
@@ -159,6 +203,117 @@ describe('runCommand', () => {
     sessionThenExec({ stdout: Buffer.from('héllo').toString('base64'), stdout_encoding: 'base64', stderr: '', exit_code: 3 });
     const sb = await provider().sandbox.create();
     expect(await sb.runCommand('x')).toMatchObject({ stdout: 'héllo', exitCode: 3 });
+  });
+});
+
+/** A server-sent event stream as the exec API sends it: output base64-encoded, exit as JSON. */
+function sse(events: [string, string][]): string {
+  return events.map(([event, data]) => `event: ${event}\ndata: ${data}\n\n`).join('');
+}
+const b64 = (text: string) => Buffer.from(text).toString('base64');
+
+function sessionThenStream(raw: string) {
+  responder = (c) => {
+    if (c.method === 'POST' && c.path === '/v1/sessions') return { status: 200, body: live };
+    if (c.path === '/v1/sessions/s_1/exec?stream=true') return { status: 200, raw, contentType: 'text/event-stream' };
+    return { status: 200, body: live };
+  };
+}
+
+describe('streamCommand', () => {
+  it('streams stdout and stderr and reports the exit code', async () => {
+    sessionThenStream(sse([['stdout', b64('one\n')], ['stderr', b64('warn\n')], ['stdout', b64('two\n')], ['exit', '{"exit_code":3}']]));
+    const sb = await provider().sandbox.create();
+    const out: string[] = [];
+    const err: string[] = [];
+    const result = await sb.runCommand('x', { onStdout: (d) => out.push(d), onStderr: (d) => err.push(d) });
+    expect(result).toMatchObject({ stdout: 'one\ntwo\n', stderr: 'warn\n', exitCode: 3 });
+    expect(out).toEqual(['one\n', 'two\n']);
+    expect(err).toEqual(['warn\n']);
+    expect(calls.find((c) => c.path.includes('/exec'))!.body!.timeout_ms).toBe(30_000);
+  });
+
+  it('reports an exit with no exit code as a failure', async () => {
+    sessionThenStream(sse([['stdout', b64('partial')], ['exit', '{}']]));
+    const sb = await provider().sandbox.create();
+    expect((await sb.runCommand('x', { onStdout: () => {} })).exitCode).toBe(-1);
+  });
+
+  it('reports a timed-out stream as exit code 124', async () => {
+    sessionThenStream(sse([['exit', '{"exit_code":-1,"timed_out":true}']]));
+    const sb = await provider().sandbox.create();
+    expect((await sb.runCommand('x', { onStdout: () => {}, timeout: 100 })).exitCode).toBe(124);
+  });
+});
+
+describe('getUrl', () => {
+  function exposing(previewUrl: string, ingressToken?: string) {
+    responder = (c) => {
+      if (c.method === 'POST' && c.path === '/v1/sessions') return { status: 200, body: live };
+      if (c.path === '/v1/sessions/s_1/expose') {
+        return { status: 200, body: { session_id: 's_1', port: c.body!.port, preview_url: previewUrl, ingress_token: ingressToken } };
+      }
+      return { status: 200, body: live };
+    };
+  }
+
+  it('exposes a public port by default', async () => {
+    exposing('https://3000-s_1.ams1.sb.inis.run/');
+    const sb = await provider().sandbox.create();
+    expect(await sb.getUrl({ port: 3000 })).toBe('https://3000-s_1.ams1.sb.inis.run');
+    expect(calls.find((c) => c.path.endsWith('/expose'))!.body).toEqual({ port: 3000, visibility: 'public' });
+  });
+
+  it('puts the ingress token in a private URL', async () => {
+    exposing('https://3000-s_1.ams1.sb.inis.run/', 'tok_abc');
+    const sb = await provider().sandbox.create();
+    expect(await sb.getUrl({ port: 3000, public: false })).toBe('https://3000-s_1.ams1.sb.inis.run/?t=tok_abc');
+    expect(calls.find((c) => c.path.endsWith('/expose'))!.body).toEqual({ port: 3000, visibility: 'token' });
+  });
+
+  it('keeps a private URL that already carries the token', async () => {
+    exposing('https://3000-s_1.ams1.sb.inis.run/?t=tok_abc', 'tok_abc');
+    const sb = await provider().sandbox.create();
+    expect(await sb.getUrl({ port: 3000, public: false })).toBe('https://3000-s_1.ams1.sb.inis.run/?t=tok_abc');
+  });
+});
+
+describe('filesystem', () => {
+  function files(read: Reply) {
+    responder = (c) => {
+      if (c.method === 'POST' && c.path === '/v1/sessions') return { status: 200, body: live };
+      if (c.path.startsWith('/v1/sessions/s_1/files')) return c.method === 'GET' ? read : { status: 204 };
+      if (c.path === '/v1/sessions/s_1/exec') return { status: 200, body: { stdout: 'from shell', stderr: '', exit_code: 0 } };
+      return { status: 200, body: live };
+    };
+  }
+
+  it('uses the file API under /workspace and the shell elsewhere', async () => {
+    files({ status: 200, body: { content: 'hi' } });
+    const sb = await provider().sandbox.create();
+    expect(await sb.filesystem.readFile('/workspace/a.txt')).toBe('hi');
+    expect(calls.at(-1)).toMatchObject({ method: 'GET', path: '/v1/sessions/s_1/files?path=%2Fworkspace%2Fa.txt&op=read' });
+    await sb.filesystem.writeFile('notes.txt', 'x');
+    expect(calls.at(-1)).toMatchObject({ method: 'PUT', path: '/v1/sessions/s_1/files', body: { path: 'notes.txt', content: 'x' } });
+    calls = [];
+    await sb.filesystem.readFile('/etc/hostname');
+    expect(calls.some((c) => c.path.includes('/files'))).toBe(false);
+    const exec = calls.find((c) => c.path.endsWith('/exec'))!;
+    expect(exec.body!.command![2]).toContain('/etc/hostname');
+  });
+
+  it('reports a 404 as file not found', async () => {
+    files({ status: 404, body: { error: 'no such file', code: 'not_found' } });
+    const sb = await provider().sandbox.create();
+    await expect(sb.filesystem.readFile('/workspace/missing')).rejects.toThrow(/^File not found: \/workspace\/missing/);
+  });
+
+  it('does not call other read errors file not found', async () => {
+    files({ status: 500, body: { error: 'disk on fire' } });
+    const sb = await provider().sandbox.create();
+    const error = await sb.filesystem.readFile('/workspace/a.txt').catch((e: Error) => e);
+    expect(String(error)).toMatch(/Failed to read \/workspace\/a\.txt: 500: disk on fire/);
+    expect(String(error)).not.toMatch(/not found/i);
   });
 });
 
@@ -188,9 +343,10 @@ describe('getById and destroy', () => {
 describe('snapshots and templates', () => {
   it('checkpoints a session', async () => {
     responder = () => ({ status: 200, body: { checkpoint_id: 'ckpt_9', parent_session_id: 's_1', size_bytes: 10, created_at: '2026-12-01T00:00:00Z' } });
-    const snap = await provider().snapshot.create('s_1', { name: 'clean' });
+    const snap = await provider().snapshot.create('s_1', { name: 'clean', metadata: { team: 'x' } });
     expect(snap).toMatchObject({ id: 'ckpt_9', provider: 'inis', metadata: { sourceInstanceId: 's_1' } });
-    expect(calls[0]).toMatchObject({ method: 'POST', path: '/v1/sessions/s_1/checkpoints', body: { name: 'clean' } });
+    expect(calls[0]).toMatchObject({ method: 'POST', path: '/v1/sessions/s_1/checkpoints' });
+    expect(calls[0].body).toEqual({ name: 'clean', labels: { team: 'x' } });
   });
 
   it('lists checkpoints per session only', async () => {

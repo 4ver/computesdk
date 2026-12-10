@@ -7,13 +7,12 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { Client, InisError, Session } from '@inis-run/sdk';
+import { Client, Session } from '@inis-run/sdk';
 import type { SessionInfo, TemplateInfo } from '@inis-run/sdk';
 import { defineProvider, InstanceSizeError, ShellFileSystem } from '@computesdk/provider';
 import type { InstanceSizeManager, Provider, ProviderSnapshotManager, ProviderTemplateManager, RegionManager } from '@computesdk/provider';
 import type {
   CommandResult,
-  CreateInstanceOptions,
   CreateSnapshotOptions,
   CreateTemplateOptions,
   FileEntry,
@@ -21,27 +20,23 @@ import type {
   InstanceSizeClass,
   ListSnapshotsOptions,
   RunCommandOptions,
-  Volume,
-  VolumeMount,
 } from 'computesdk';
+import {
+  buildScript,
+  clientOf,
+  createOptionsOf,
+  decode,
+  DEFAULT_COMMAND_TIMEOUT_MS,
+  fail,
+  inWorkspace,
+  message,
+  REQUEST_TIMEOUT_MARGIN_MS,
+  statusOf,
+  waitUntilReady,
+} from './internal';
+import type { InisConfig } from './internal';
 
-/** inis.run configuration. */
-export interface InisConfig {
-  /** inis.run API key. Falls back to the INIS_API_KEY environment variable. */
-  apiKey?: string;
-  /** API base URL. Falls back to INIS_BASE_URL, then https://api.inis.run. */
-  baseUrl?: string;
-  /** Template booted when create() names none (default: the account default, `base`). */
-  template?: string;
-  /**
-   * Prefix for generated session names. Only needed for an API key that
-   * requires one (falls back to INIS_NAME_PREFIX); without it sessions are
-   * created unnamed.
-   */
-  namePrefix?: string;
-  /** HTTP timeout in ms for each API request (default 120000). */
-  requestTimeoutMs?: number;
-}
+export type { InisConfig, EgressPolicy } from './internal';
 
 /** A session handle plus the client that made it. */
 export interface InisInstance {
@@ -78,13 +73,8 @@ export interface InisTemplateOptions extends CreateTemplateOptions {
   image?: string;
 }
 
-/** `@inis-run/sdk` does not export these two types by name. */
-type CreateSessionOptions = NonNullable<Parameters<Client['sessions']['create']>[0]>;
 type CheckpointInfo = Awaited<ReturnType<Session['checkpoint']>>;
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
-/** Headroom over a command's own timeout, so the HTTP request outlives it. */
-const REQUEST_TIMEOUT_MARGIN_MS = 30_000;
 /** Longest `max_lifetime_ms` the API accepts. */
 const MAX_LIFETIME_MS = 24 * 60 * 60 * 1000;
 /** Checkpoint ids carry this prefix. */
@@ -99,100 +89,29 @@ const SIZES: Readonly<Partial<Record<InstanceSizeClass, { vcpus: number; memMb: 
   xl: { vcpus: 8, memMb: 16384 },
 });
 
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-/** ComputeSDK create options that are not passed through as native session options. */
-const PORTABLE_OPTIONS = [
-  'timeout', 'envs', 'name', 'metadata', 'templateId', 'image', 'volumes', 'snapshotId', 'runtime',
-  'sizeClass', 'regionClass', 'regionMode', 'signal', 'sandboxId', 'instanceId', 'namespace', 'directory', 'ephemeral',
-];
-
-function env(name: string): string | undefined {
-  return typeof process !== 'undefined' ? process.env?.[name] || undefined : undefined;
-}
-
-function clientOf(config: InisConfig, timeoutMs?: number): Client {
-  const token = config.apiKey || env('INIS_API_KEY');
-  if (!token) {
-    throw new Error(
-      'Missing inis.run API key.\n\n' +
-      'Create one at https://app.inis.run (API keys)\n' +
-      'Then pass it: inis({ apiKey: "..." })\n' +
-      'Or set INIS_API_KEY in your environment.'
-    );
-  }
-  return new Client({
-    token,
-    baseUrl: config.baseUrl || env('INIS_BASE_URL'),
-    timeoutMs: timeoutMs ?? config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
-  });
-}
-
-function statusOf(error: unknown): number | undefined {
-  return error instanceof InisError ? (error as InisError & { status?: number }).status : undefined;
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function fail(what: string, error: unknown): never {
-  if (statusOf(error) === 401) throw new Error('inis.run authentication failed. Check your INIS_API_KEY.');
-  throw new Error(`${what}: ${message(error)}`);
-}
-
 /** A session that still exists (an ended or failed one is not an instance). */
 function isActive(state: string | undefined): boolean {
   return state === 'live' || state === 'creating' || state === 'paused';
 }
 
-/** Single-quote a value for bash. */
-function quote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-/** The native file API serves /workspace only; other paths go through the shell. */
-function inWorkspace(path: string): boolean {
-  return path === '/workspace' || path.startsWith('/workspace/') || !path.startsWith('/');
-}
-
-function suffix(): string {
-  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function decode(text: string, encoding?: 'base64'): string {
-  return encoding === 'base64' ? Buffer.from(text, 'base64').toString('utf8') : text;
-}
-
-/** The exec API takes no env and only a cwd under /workspace, so both go into the script. */
-export function buildScript(command: string, options?: RunCommandOptions): string {
-  let script = command;
-  const vars = Object.entries(options?.env ?? {});
-  if (vars.length > 0) {
-    for (const [key] of vars) {
-      if (!ENV_NAME.test(key)) throw new Error(`Invalid environment variable name: ${key}`);
-    }
-    script = `${vars.map(([k, v]) => `export ${k}=${quote(v)}`).join('; ')}; ${script}`;
-  }
-  if (options?.cwd) script = `cd ${quote(options.cwd)} && { ${script}\n}`;
-  if (options?.background) script = `nohup bash -c ${quote(script)} > /dev/null 2>&1 &`;
-  return script;
-}
-
 /** A handle whose HTTP timeout outlives the command's own timeout. */
-function handleFor(instance: InisInstance, timeout?: number): Session {
+function handleFor(instance: InisInstance, timeout: number): Session {
   const { client, session } = instance;
-  if (timeout === undefined || timeout + REQUEST_TIMEOUT_MARGIN_MS <= client.timeoutMs) return session;
+  if (timeout + REQUEST_TIMEOUT_MARGIN_MS <= client.timeoutMs) return session;
   return new Session(client.baseUrl, client.token, timeout + REQUEST_TIMEOUT_MARGIN_MS, session.sessionId);
 }
 
+/**
+ * The platform stops a command after `timeout` (30s when unset, its own
+ * default), and the HTTP request is held open past that, so the client never
+ * gives up on a command that is still running.
+ */
 async function runCommand(instance: InisInstance, command: string, options?: RunCommandOptions): Promise<CommandResult> {
   const started = Date.now();
   const script = buildScript(command, options);
+  const timeout = options?.timeout ?? DEFAULT_COMMAND_TIMEOUT_MS;
   try {
-    const result = await handleFor(instance, options?.timeout).exec(script, {
-      ...(options?.timeout !== undefined && { timeoutMs: options.timeout }),
-    });
+    const result = await handleFor(instance, timeout).exec(script, { timeoutMs: timeout });
     return {
       stdout: decode(result.stdout, result.stdoutEncoding),
       stderr: decode(result.stderr, result.stderrEncoding),
@@ -209,13 +128,24 @@ async function streamCommand(instance: InisInstance, command: string, options: R
   if (options.background) return runCommand(instance, command, options);
   const started = Date.now();
   const script = buildScript(command, options);
+  const timeout = options.timeout ?? DEFAULT_COMMAND_TIMEOUT_MS;
   let stdout = '';
   let stderr = '';
+  // execStream has no HTTP timeout of its own, so give up a margin after the
+  // platform should have ended the command rather than wait forever.
+  const events = instance.session.execStream(script, { timeoutMs: timeout })[Symbol.asyncIterator]();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`no exit status ${timeout + REQUEST_TIMEOUT_MARGIN_MS}ms after the command started`)),
+      timeout + REQUEST_TIMEOUT_MARGIN_MS,
+    );
+  });
   try {
-    // execStream has no HTTP timeout of its own (plain fetch), so unlike runCommand it needs no longer-lived handle.
-    for await (const event of instance.session.execStream(script, {
-      ...(options.timeout !== undefined && { timeoutMs: options.timeout }),
-    })) {
+    for (;;) {
+      const next = await Promise.race([events.next(), expired]);
+      if (next.done) break;
+      const event = next.value;
       if (event.stream === 'stdout') {
         stdout += event.data;
         options.onStdout?.(event.data);
@@ -223,82 +153,27 @@ async function streamCommand(instance: InisInstance, command: string, options: R
         stderr += event.data;
         options.onStderr?.(event.data);
       } else if (event.stream === 'exit') {
-        const exitCode = event.timedOut ? 124 : event.exitCode ?? 0;
+        // An exit with no code is not a success.
+        const exitCode = event.timedOut ? 124 : event.exitCode ?? -1;
         return { stdout, stderr, exitCode, durationMs: Date.now() - started };
       } else if (event.stream === 'error') {
         throw new Error(event.data);
       }
     }
   } catch (error) {
+    // Closing the stream makes the server kill the command.
+    void events.return?.(undefined)?.catch(() => {});
     fail('inis.run command failed', error);
+  } finally {
+    clearTimeout(timer);
   }
   throw new Error('inis.run command stream ended without an exit status');
 }
 
-function volumeId(volume: string | Volume): string {
-  const id = typeof volume === 'string' ? volume : volume.id ?? volume.name;
-  if (!id) throw new Error('An inis.run volume is addressed by its id (vol_...).');
-  return id;
-}
-
-/** Native create options from ComputeSDK's. */
-export function createOptionsOf(config: InisConfig, options: CreateInstanceOptions = {}): CreateSessionOptions {
-  const { timeout, envs, name, metadata, templateId, image, volumes } = options;
-  const native: Record<string, unknown> = { ...options };
-  // Handled here, handled by the framework, or not applicable to a session.
-  for (const key of PORTABLE_OPTIONS) delete native[key];
-  // ComputeSDK's egress router (`{ injectorUrl, ... }`) is set up by the framework after create;
-  // only inis.run's own policy (`{ mode, allow }`) goes to the session.
-  const egress = native.egress;
-  if (egress !== undefined && (typeof egress !== 'object' || Array.isArray(egress) || 'injectorUrl' in (egress as object))) {
-    delete native.egress;
-  }
-
-  if (image !== undefined) {
-    throw new Error('inis.run boots templates, not images: import the image with template.create({ name, image }) and pass its name as templateId.');
-  }
-
-  const out: CreateSessionOptions = { ...(native as CreateSessionOptions) };
-  const prefix = config.namePrefix ?? env('INIS_NAME_PREFIX');
-  const sessionName = name ?? (prefix ? `${prefix}${suffix()}` : undefined);
-  if (sessionName) out.name = sessionName;
-
-  if (metadata && typeof metadata === 'object') {
-    const labels: Record<string, string> = { ...(out.labels ?? {}) };
-    for (const [k, v] of Object.entries(metadata)) labels[k] = typeof v === 'string' ? v : JSON.stringify(v);
-    if (Object.keys(labels).length > 0) out.labels = labels;
-  }
-  if (envs && Object.keys(envs).length > 0) out.env = { ...(out.env ?? {}), ...envs };
-
-  const template = templateId ?? out.template ?? config.template;
-  if (template) out.template = template;
-
-  // ComputeSDK's `timeout` is the instance's lifetime.
-  if (timeout !== undefined && out.maxLifetimeMs === undefined) out.maxLifetimeMs = timeout;
-
-  if (volumes && volumes.length > 0) {
-    const [mount, ...rest] = volumes as VolumeMount[];
-    if (rest.length > 0 || mount.mountPath !== '/workspace' || mount.readOnly) {
-      throw new Error('An inis.run session takes one volume, as its read-write /workspace.');
-    }
-    out.volumeId = volumeId(mount.volume);
-  }
-  return out;
-}
-
-/** Longest wait for a session created from a checkpoint to come up. */
-const READY_TIMEOUT_MS = 5 * 60 * 1000;
-
-/** Polls a new session until it leaves `creating`; throws unless it is usable. */
-export async function waitUntilReady(session: Session, timeoutMs = READY_TIMEOUT_MS): Promise<SessionInfo> {
-  const deadline = Date.now() + timeoutMs;
-  for (let attempt = 0; ; attempt++) {
-    const info = await session.get();
-    if (info.state === 'live' || info.state === 'paused') return info;
-    if (info.state !== 'creating') throw new Error(`session ${session.sessionId} is ${info.state}`);
-    if (Date.now() >= deadline) throw new Error(`session ${session.sessionId} did not become ready in time`);
-    await new Promise((resolve) => setTimeout(resolve, [25, 50, 100, 200][Math.min(attempt, 3)]));
-  }
+/** Whether a failed create POST may still have made a session: a timeout, a network error or a 5xx, never a 4xx. */
+function mayHaveCreated(error: unknown): boolean {
+  const status = statusOf(error);
+  return status === undefined || status >= 500;
 }
 
 function wrap(client: Client, session: Session, info?: SessionInfo) {
@@ -395,18 +270,21 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
             fail('Failed to create inis.run session', error);
           }
         }
-        // The SDK waits for readiness itself. If that wait fails, replaying the
-        // create with the same idempotency key returns the session it made (or
-        // a new one, if the first never arrived), so nothing is left running.
-        // This keeps the happy path at one request, with no extra readiness GET.
+        // The SDK waits for readiness itself. If the POST timed out, hit a 5xx,
+        // or the session failed to come up, replaying the create with the same
+        // idempotency key returns the session it made (or a new one, if the
+        // first never arrived), so nothing is left running. A 4xx made nothing
+        // and is not replayed. The happy path stays at one request.
         const native = createOptionsOf(config, options);
         const createOptions = { ...native, idempotencyKey: native.idempotencyKey ?? `csdk-${randomUUID()}` };
         try {
           return wrap(client, await client.sessions.create(createOptions));
         } catch (error) {
-          await client.sessions.create({ ...createOptions, wait: false })
-            .then((orphan) => orphan.destroy())
-            .catch(() => {});
+          if (mayHaveCreated(error)) {
+            await client.sessions.create({ ...createOptions, wait: false })
+              .then((orphan) => orphan.destroy())
+              .catch(() => {});
+          }
           fail('Failed to create inis.run session', error);
         }
       },
@@ -478,9 +356,15 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
 
       getUrl: async (instance, options) => {
         try {
-          // `public: false` asks for a URL that needs the session's ingress token.
-          const exposed = await instance.session.expose(options.port, options.public === false ? 'token' : 'public');
+          // `public: false` exposes a token port: the URL carries the session's
+          // ingress token as `?t=`, so whoever holds the URL can open it.
+          const token = options.public === false;
+          const exposed = await instance.session.expose(options.port, token ? 'token' : 'public');
           const url = new URL(exposed.previewUrl);
+          if (token && !url.searchParams.has('t')) {
+            if (!exposed.ingressToken) throw new Error('inis.run returned no ingress token for a token port');
+            url.searchParams.set('t', exposed.ingressToken);
+          }
           if (options.protocol) url.protocol = `${options.protocol.replace(/:$/, '')}:`;
           return url.toString().replace(/\/$/, '');
         } catch (error) {
@@ -506,7 +390,8 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
           try {
             return await instance.session.readFile(path);
           } catch (error) {
-            throw new Error(`File not found or cannot be read: ${path} (${message(error)})`);
+            if (statusOf(error) === 404) throw new Error(`File not found: ${path} (${message(error)})`);
+            fail(`Failed to read ${path}`, error);
           }
         },
         writeFile: async (instance, path, content, run) => {

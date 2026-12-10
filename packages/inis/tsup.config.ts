@@ -7,4 +7,7 @@ export default defineConfig({
   splitting: false,
   sourcemap: true,
   clean: true,
+  // @inis-run/sdk is ESM-only. Bundling it keeps the CommonJS entry usable.
+  // Its `ws` dependency is CommonJS and stays external (it is a dependency here).
+  noExternal: ['@inis-run/sdk'],
 })

@@ -51,7 +51,8 @@
   "dependencies": {
     "@computesdk/provider": "workspace:*",
     "@inis-run/sdk": "^0.8.0",
-    "computesdk": "workspace:*"
+    "computesdk": "workspace:*",
+    "ws": "^8.18.1"
   },
   "devDependencies": {
     "@computesdk/test-utils": "workspace:*",
