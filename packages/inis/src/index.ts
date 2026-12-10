@@ -484,7 +484,10 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
           const shell = () => shellFs(instance, run).writeFile(path, content);
           if (!inWorkspace(path)) return shell();
           try {
-            if (Buffer.byteLength(JSON.stringify({ path, content })) <= JSON_WRITE_LIMIT_BYTES) {
+            // Small files go as JSON. The size test is on the raw bytes: JSON
+            // escaping at most sextuples them, and stringifying a large file
+            // just to measure it cost seconds.
+            if (Buffer.byteLength(content) * 6 + Buffer.byteLength(path) + 64 <= JSON_WRITE_LIMIT_BYTES) {
               await instance.session.writeFile(path, content);
             } else {
               await writeFileStream(instance.client, instance.session.sessionId, path, content);

@@ -3,7 +3,7 @@
  * the unit tests import them from here.
  */
 
-import { createHash } from 'node:crypto';
+import { randomUUID, webcrypto } from 'node:crypto';
 import { posix } from 'node:path';
 import { Client, InisError, Session } from '@inis-run/sdk';
 import type { SessionInfo } from '@inis-run/sdk';
@@ -235,38 +235,141 @@ function transferTimeoutMs(client: Client, bytes: number): number {
   return client.timeoutMs + Math.ceil(bytes / (1024 * 1024)) * 1000;
 }
 
-/**
- * GET /v1/sessions/{id}/files/stream: the whole file as raw bytes. Unlike
- * `op=read` it has no 4 MiB cap.
- */
-export async function readFileStream(client: Client, sessionId: string, path: string): Promise<string> {
-  const params = new URLSearchParams({ path });
-  const resp = await fetch(`${client.baseUrl}/v1/sessions/${sessionId}/files/stream?${params}`, {
+/** Files at least this large move as parallel parts: one stream runs at a fraction of the link. */
+export const PARALLEL_MIN_BYTES = 32 * 1024 * 1024;
+/** Parts a large file moves in. Four measured best (more contend on a 1 vCPU guest). */
+export const PARALLEL_PARTS = 4;
+
+/** A name for temporary part files next to `path`. */
+function partPrefix(path: string): string {
+  return `${posix.dirname(path)}/.csdk-${randomUUID().slice(0, 12)}.`;
+}
+
+/** sha256 off the main thread, so it overlaps the transfer. */
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  return Buffer.from(await webcrypto.subtle.digest('SHA-256', bytes)).toString('hex');
+}
+
+/** Runs a short script in the session as its own user; throws on a non-zero exit. */
+async function sessionScript(client: Client, sessionId: string, script: string): Promise<string> {
+  const result = await client.sessions.attach(sessionId).exec(script, { timeoutMs: 120_000 });
+  const stdout = decode(result.stdout, result.stdoutEncoding);
+  if (result.exitCode !== 0 || result.timedOut) {
+    throw new Error(decode(result.stderr, result.stderrEncoding).trim() || `exit ${result.exitCode}`);
+  }
+  return stdout;
+}
+
+function streamUrl(client: Client, sessionId: string, path: string): string {
+  return `${client.baseUrl}/v1/sessions/${sessionId}/files/stream?${new URLSearchParams({ path })}`;
+}
+
+async function getStream(client: Client, sessionId: string, path: string, bytesHint: number): Promise<Response> {
+  const resp = await fetch(streamUrl(client, sessionId, path), {
     headers: { Authorization: `Bearer ${client.token}` },
-    signal: AbortSignal.timeout(transferTimeoutMs(client, 128 * 1024 * 1024)),
+    signal: AbortSignal.timeout(transferTimeoutMs(client, bytesHint)),
   });
   if (!resp.ok) throw await errorOf(resp);
-  return Buffer.from(await resp.arrayBuffer()).toString('utf8');
+  return resp;
+}
+
+/** Reads the first `n` bytes of a body, then leaves the rest unread. */
+async function readPrefix(reader: ReadableStreamDefaultReader<Uint8Array>, n: number): Promise<{ head: Buffer; spill: Buffer[] }> {
+  const chunks: Buffer[] = [];
+  let got = 0;
+  while (got < n) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(Buffer.from(value));
+    got += value.length;
+  }
+  const all = Buffer.concat(chunks);
+  return { head: all.subarray(0, Math.min(n, all.length)), spill: all.length > n ? [all.subarray(n)] : [] };
+}
+
+async function readRest(reader: ReadableStreamDefaultReader<Uint8Array>, chunks: Buffer[]): Promise<Buffer> {
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks);
+    chunks.push(Buffer.from(value));
+  }
 }
 
 /**
- * PUT /v1/sessions/{id}/files/stream: raw bytes, with no 8 MiB body cap.
- * Checks the server's byte count and sha256 against what was sent.
+ * GET /v1/sessions/{id}/files/stream: the whole file as raw bytes. Unlike
+ * `op=read` it has no 4 MiB cap. A large file is read in parallel: the first
+ * part from this stream, and the rest split into part files in the session
+ * and fetched at once. If the split fails, the first stream is read to the end.
  */
-export async function writeFileStream(client: Client, sessionId: string, path: string, content: string): Promise<void> {
-  const bytes = Buffer.from(content, 'utf8');
-  const params = new URLSearchParams({ path });
-  const resp = await fetch(`${client.baseUrl}/v1/sessions/${sessionId}/files/stream?${params}`, {
+export async function readFileStream(client: Client, sessionId: string, path: string): Promise<string> {
+  const resp = await getStream(client, sessionId, path, 128 * 1024 * 1024);
+  const length = Number(resp.headers.get('content-length'));
+  if (!resp.body || !Number.isSafeInteger(length) || length < PARALLEL_MIN_BYTES) {
+    return Buffer.from(await resp.arrayBuffer()).toString('utf8');
+  }
+  const partBytes = Math.ceil(length / PARALLEL_PARTS);
+  const prefix = partPrefix(path);
+  const names = Array.from({ length: Math.ceil((length - partBytes) / partBytes) }, (_, i) => `${prefix}${String(i).padStart(3, '0')}`);
+  const reader = resp.body.getReader();
+  const split = sessionScript(client, sessionId,
+    `tail -c +${partBytes + 1} -- ${quote(path)} | split -b ${partBytes} -d -a 3 - ${quote(prefix)}`).then(() => true, () => false);
+  try {
+    // The first part streams while the session splits the rest.
+    const firstPart = readPrefix(reader, partBytes);
+    firstPart.catch(() => {});
+    if (!(await split)) {
+      const first = await firstPart;
+      return (await readRest(reader, [first.head, ...first.spill])).toString('utf8');
+    }
+    const [first, rest] = await Promise.all([
+      firstPart,
+      Promise.all(names.map(async (name) => Buffer.from(await (await getStream(client, sessionId, name, partBytes)).arrayBuffer()))),
+    ]);
+    const all = Buffer.concat([first.head, ...rest]);
+    if (all.length !== length) throw new Error(`read of ${path} came back short (${all.length} of ${length} bytes)`);
+    return all.toString('utf8');
+  } finally {
+    await reader.cancel().catch(() => {});
+    await split;
+    await sessionScript(client, sessionId, `rm -f -- ${quote(prefix)}*`).catch(() => {});
+  }
+}
+
+/** PUT one stream; checks the server's byte count and sha256 against what was sent. */
+async function putStream(client: Client, sessionId: string, path: string, bytes: Buffer, label = path): Promise<void> {
+  const digest = sha256Hex(bytes);
+  const resp = await fetch(streamUrl(client, sessionId, path), {
     method: 'PUT',
     headers: { Authorization: `Bearer ${client.token}`, 'Content-Type': 'application/octet-stream' },
-    body: bytes,
+    body: bytes as Uint8Array<ArrayBuffer>,
     signal: AbortSignal.timeout(transferTimeoutMs(client, bytes.length)),
   });
   if (!resp.ok) throw await errorOf(resp);
   const data = (await resp.json()) as { bytes?: unknown; sha256?: unknown };
-  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const sha256 = await digest;
   if (Number(data.bytes) !== bytes.length || (data.sha256 !== undefined && data.sha256 !== sha256)) {
-    throw new Error(`upload of ${path} did not arrive intact (sent ${bytes.length} bytes, server has ${String(data.bytes)})`);
+    throw new Error(`upload of ${label} did not arrive intact (sent ${bytes.length} bytes, server has ${String(data.bytes)})`);
+  }
+}
+
+/**
+ * PUT /v1/sessions/{id}/files/stream: raw bytes, with no 8 MiB body cap.
+ * A large file goes up as parallel parts, joined in the session.
+ */
+export async function writeFileStream(client: Client, sessionId: string, path: string, content: string): Promise<void> {
+  const bytes = Buffer.from(content, 'utf8');
+  if (bytes.length < PARALLEL_MIN_BYTES) return putStream(client, sessionId, path, bytes);
+  const partBytes = Math.ceil(bytes.length / PARALLEL_PARTS);
+  const prefix = partPrefix(path);
+  const names = Array.from({ length: Math.ceil(bytes.length / partBytes) }, (_, i) => `${prefix}${String(i).padStart(3, '0')}`);
+  const parts = names.map((q) => quote(q)).join(' ');
+  try {
+    await Promise.all(names.map((name, i) =>
+      putStream(client, sessionId, name, bytes.subarray(i * partBytes, (i + 1) * partBytes), `${path} (part ${i + 1} of ${names.length})`)));
+    await sessionScript(client, sessionId, `cat -- ${parts} > ${quote(path)}; rc=$?; rm -f -- ${parts}; exit $rc`);
+  } catch (error) {
+    await sessionScript(client, sessionId, `rm -f -- ${parts}`).catch(() => {});
+    throw error;
   }
 }
 

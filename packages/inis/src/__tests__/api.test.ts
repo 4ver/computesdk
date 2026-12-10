@@ -29,7 +29,9 @@ beforeAll(async () => {
     calls.push(c);
     const r = responder(c);
     if (r.delayMs) await new Promise((resolve) => setTimeout(resolve, r.delayMs));
-    res.writeHead(r.status, { 'content-type': r.contentType ?? 'application/json' });
+    // Like the real file stream, a whole-file body carries its Content-Length.
+    const length = Buffer.isBuffer(r.raw) && !r.hold ? { 'content-length': String(r.raw.length) } : {};
+    res.writeHead(r.status, { 'content-type': r.contentType ?? 'application/json', ...length });
     if (r.hold) {
       const entry = { closed: false };
       held.push(entry);
@@ -436,15 +438,41 @@ describe('filesystem', () => {
   let store: Map<string, Buffer>;
   let refuse: Map<string, Reply>;
   let streamSha: string | undefined;
+  let splitFails: boolean;
 
   beforeEach(() => {
+    splitFails = false;
     store = new Map();
     refuse = new Map();
     streamSha = undefined;
     responder = (c) => {
       if (c.method === 'POST' && c.path === '/v1/sessions') return { status: 200, body: live };
-      // The shell file layer reads files as base64.
-      if (c.path === '/v1/sessions/s_1/exec') return { status: 200, body: { stdout: b64('from shell'), stderr: '', exit_code: 0 } };
+      if (c.path === '/v1/sessions/s_1/exec') {
+        const script = String(c.body!.command![2]);
+        const args = (text: string) => [...text.matchAll(/'([^']*)'/g)].map((m) => m[1]);
+        // Large transfers: joining uploaded parts, splitting a file to read, removing parts.
+        const join = /^cat -- (.*) > ('[^']*'); rc=/.exec(script);
+        if (join) {
+          store.set(args(join[2])[0], Buffer.concat(args(join[1]).map((q) => store.get(q)!)));
+          for (const q of args(join[1])) store.delete(q);
+          return { status: 200, body: { stdout: '', stderr: '', exit_code: 0 } };
+        }
+        const split = /^tail -c \+(\d+) -- ('[^']*') \| split -b (\d+) -d -a 3 - ('[^']*')$/.exec(script);
+        if (split) {
+          if (splitFails) return { status: 200, body: { stdout: '', stderr: 'split: read-only file system', exit_code: 1 } };
+          const rest = store.get(args(split[2])[0])!.subarray(Number(split[1]) - 1);
+          const size = Number(split[3]);
+          for (let i = 0; i * size < rest.length; i++) store.set(`${args(split[4])[0]}${String(i).padStart(3, '0')}`, rest.subarray(i * size, (i + 1) * size));
+          return { status: 200, body: { stdout: '', stderr: '', exit_code: 0 } };
+        }
+        const rm = /^rm -f -- (.*)$/.exec(script);
+        if (rm) {
+          for (const q of args(rm[1])) for (const k of [...store.keys()]) if (k === q || (rm[1].endsWith('*') && k.startsWith(q))) store.delete(k);
+          return { status: 200, body: { stdout: '', stderr: '', exit_code: 0 } };
+        }
+        // The shell file layer reads files as base64.
+        return { status: 200, body: { stdout: b64('from shell'), stderr: '', exit_code: 0 } };
+      }
       const url = new URL(c.path, 'http://x');
       if (!url.pathname.startsWith('/v1/sessions/s_1/files')) return { status: 200, body: live };
       const path = url.searchParams.get('path') ?? (c.body?.path as string | undefined) ?? '';
@@ -525,6 +553,68 @@ describe('filesystem', () => {
     const back = await sb.filesystem.readFile('big.txt');
     expect(back.length).toBe(content.length);
     expect(back === content).toBe(true);
+  });
+
+  const large = () => {
+    const unit = 'abc✓\n"';
+    return unit.repeat(Math.ceil((40 * 1024 * 1024) / Buffer.byteLength(unit)));
+  };
+  const streamPuts = () => calls.filter((c) => c.method === 'PUT' && c.path.includes('/files/stream'));
+  const streamGets = () => calls.filter((c) => c.method === 'GET' && c.path.includes('/files/stream'));
+
+  it('writes a large file as four parallel parts joined in the session, leaving no parts behind', async () => {
+    const sb = await provider().sandbox.create();
+    const content = large();
+    calls = [];
+    await sb.filesystem.writeFile('big.txt', content);
+    expect(streamPuts()).toHaveLength(4);
+    expect(streamPuts().every((c) => decodeURIComponent(c.path).includes('/workspace/.csdk-'))).toBe(true);
+    expect(execs()).toHaveLength(1);
+    expect(store.get('/workspace/big.txt')!.equals(Buffer.from(content))).toBe(true);
+    expect([...store.keys()]).toEqual(['/workspace/big.txt']);
+  });
+
+  it('does not stringify a large file to decide how to send it', async () => {
+    const sb = await provider().sandbox.create();
+    const content = 'x'.repeat(2 * 1024 * 1024);
+    const spy = vi.spyOn(JSON, 'stringify');
+    try {
+      await sb.filesystem.writeFile('two.txt', content);
+      const stringified = spy.mock.calls.some(([value]) => String((value as { content?: unknown } | null)?.content ?? '').length >= content.length);
+      expect(stringified).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(streamPuts()).toHaveLength(1);
+  });
+
+  it('cleans up the parts when one does not arrive intact', async () => {
+    streamSha = 'not-the-hash';
+    const sb = await provider().sandbox.create();
+    await expect(sb.filesystem.writeFile('big.txt', large())).rejects.toThrow(/part \d of 4.*did not arrive intact/);
+    expect(execs().at(-1)!.body!.command![2]).toMatch(/^rm -f -- /);
+    expect(store.size).toBe(0);
+  });
+
+  it('reads a large file in parallel parts, leaving no parts behind', async () => {
+    const content = large();
+    store.set('/workspace/big.txt', Buffer.from(content));
+    const sb = await provider().sandbox.create();
+    calls = [];
+    const back = await sb.filesystem.readFile('big.txt');
+    expect(back === content).toBe(true);
+    expect(streamGets()).toHaveLength(4);
+    expect([...store.keys()]).toEqual(['/workspace/big.txt']);
+  });
+
+  it('reads a large file through one stream when the session cannot split it', async () => {
+    splitFails = true;
+    const content = large();
+    store.set('/workspace/big.txt', Buffer.from(content));
+    const sb = await provider().sandbox.create();
+    calls = [];
+    expect((await sb.filesystem.readFile('big.txt')) === content).toBe(true);
+    expect(streamGets()).toHaveLength(1);
   });
 
   it('fails a streamed write that did not arrive intact', async () => {
