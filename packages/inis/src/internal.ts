@@ -363,9 +363,15 @@ export async function writeFileStream(client: Client, sessionId: string, path: s
   const prefix = partPrefix(path);
   const names = Array.from({ length: Math.ceil(bytes.length / partBytes) }, (_, i) => `${prefix}${String(i).padStart(3, '0')}`);
   const parts = names.map((q) => quote(q)).join(' ');
+  // Every upload settles before any cleanup, so no part lands after its rm.
+  const uploads = await Promise.allSettled(names.map((name, i) =>
+    putStream(client, sessionId, name, bytes.subarray(i * partBytes, (i + 1) * partBytes), `${path} (part ${i + 1} of ${names.length})`)));
+  const failed = uploads.find((u): u is PromiseRejectedResult => u.status === 'rejected');
+  if (failed) {
+    await sessionScript(client, sessionId, `rm -f -- ${parts}`).catch(() => {});
+    throw failed.reason;
+  }
   try {
-    await Promise.all(names.map((name, i) =>
-      putStream(client, sessionId, name, bytes.subarray(i * partBytes, (i + 1) * partBytes), `${path} (part ${i + 1} of ${names.length})`)));
     await sessionScript(client, sessionId, `cat -- ${parts} > ${quote(path)}; rc=$?; rm -f -- ${parts}; exit $rc`);
   } catch (error) {
     await sessionScript(client, sessionId, `rm -f -- ${parts}`).catch(() => {});

@@ -607,6 +607,25 @@ describe('filesystem', () => {
     expect(store.size).toBe(0);
   });
 
+  it('removes the parts only after every upload has settled, when one fails first', async () => {
+    const sb = await provider().sandbox.create();
+    let puts = 0;
+    const inner = responder;
+    responder = (c) => {
+      if (c.method === 'PUT' && c.path.includes('/files/stream')) {
+        // The first part fails at once; the others land late.
+        if (puts++ === 0) return { status: 500, body: { error: 'disk on fire' } };
+        setTimeout(() => inner(c), 250);
+        return { status: 200, body: { bytes: c.rawBody.length, sha256: createHash('sha256').update(c.rawBody).digest('hex') }, delayMs: 300 };
+      }
+      return inner(c);
+    };
+    await expect(sb.filesystem.writeFile('big.txt', large())).rejects.toThrow(/disk on fire/);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(execs().at(-1)!.body!.command![2]).toMatch(/^rm -f -- /);
+    expect(store.size).toBe(0);
+  });
+
   it('reads a large file in parallel parts, leaving no parts behind', async () => {
     const content = large();
     store.set('/workspace/big.txt', Buffer.from(content));
