@@ -460,11 +460,12 @@ describe('filesystem', () => {
   let refuse: Map<string, Reply>;
   let streamSha: string | undefined;
   let splitFails: boolean;
-  let joinDenied: boolean;
+  /** Paths (files and directories) owned by root, as a runAsRoot command would leave them. */
+  let rootOwned: Set<string>;
 
   beforeEach(() => {
     splitFails = false;
-    joinDenied = false;
+    rootOwned = new Set();
     store = new Map();
     refuse = new Map();
     streamSha = undefined;
@@ -474,24 +475,38 @@ describe('filesystem', () => {
         const script = String(c.body!.command![2]);
         const args = (text: string) => [...text.matchAll(/'([^']*)'/g)].map((m) => m[1]);
         // Large transfers: joining uploaded parts, splitting a file to read, removing parts.
-        if (joinDenied && script.startsWith('cat -- ')) {
-          // As bash would: a script that removes the parts unconditionally does so even when cat fails.
-          const unconditional = /^cat -- (.*) > '[^']*'; rc=\$\?; rm/.exec(script);
-          if (unconditional) for (const q of args(unconditional[1])) store.delete(q);
-          return { status: 200, body: { stdout: '', stderr: 'bash: /workspace/big.txt: Permission denied', exit_code: 1 } };
-        }
-        const rootJoin = /^sudo -n sh -c '[^']*' (.*)$/.exec(script);
-        if (rootJoin) {
-          const [target, ...names] = args(rootJoin[1]);
-          store.set(target, Buffer.concat(names.map((q) => store.get(q)!)));
-          for (const q of names) store.delete(q);
-          return { status: 200, body: { stdout: '', stderr: '', exit_code: 0 } };
-        }
-        const join = /^cat -- (.*) > ('[^']*') && rm -f -- /.exec(script);
+        // `sudo -n sh -c '<script>'` runs the inner script as root.
+        const sudo = /^sudo -n sh -c '(.*)'$/s.exec(script);
+        const asRoot = Boolean(sudo);
+        const inner = sudo ? sudo[1].replace(/'\\''/g, "'") : script;
+        const ok = { status: 200, body: { stdout: '', stderr: '', exit_code: 0 } };
+        const denied = (what: string) => ({ status: 200, body: { stdout: '', stderr: `bash: ${what}: Permission denied`, exit_code: 1 } });
+        // The sandbox user cannot create or truncate files in a root-owned directory, nor write a root-owned file; it can rename over one.
+        const canCreate = (file: string) => asRoot || !rootOwned.has(file.slice(0, file.lastIndexOf('/')));
+        const canWrite = (file: string) => canCreate(file) && (asRoot || !rootOwned.has(file));
+        const join = /^cat -- (.*) > ('[^']*') && mv -f -- ('[^']*') ('[^']*') && rm -f -- (.*)$/.exec(inner);
         if (join) {
-          store.set(args(join[2])[0], Buffer.concat(args(join[1]).map((q) => store.get(q)!)));
-          for (const q of args(join[1])) store.delete(q);
-          return { status: 200, body: { stdout: '', stderr: '', exit_code: 0 } };
+          const [tmp] = args(join[2]);
+          const [target] = args(join[4]);
+          if (!canWrite(tmp)) return denied(tmp);
+          if (!canCreate(target)) return denied(target);
+          store.set(target, Buffer.concat(args(join[1]).map((q) => store.get(q)!)));
+          rootOwned.delete(target);
+          for (const q of args(join[5])) store.delete(q);
+          return ok;
+        }
+        const directJoin = /^cat -- (.*) > ('[^']*') && rm -f -- (.*)$/.exec(inner);
+        if (directJoin) {
+          const [target] = args(directJoin[2]);
+          if (!canWrite(target)) return denied(target);
+          store.set(target, Buffer.concat(args(directJoin[1]).map((q) => store.get(q)!)));
+          for (const q of args(directJoin[3])) store.delete(q);
+          return ok;
+        }
+        const rmScript = /^rm -f -- (.*)$/.exec(inner);
+        if (rmScript) {
+          for (const q of args(rmScript[1])) for (const k of [...store.keys()]) if (k === q || (rmScript[1].endsWith('*') && k.startsWith(q))) store.delete(k);
+          return ok;
         }
         const split = /^tail -c \+(\d+) -- ('[^']*') \| split -b (\d+) -d -a 3 - ('[^']*')$/.exec(script);
         if (split) {
@@ -499,11 +514,6 @@ describe('filesystem', () => {
           const rest = store.get(args(split[2])[0])!.subarray(Number(split[1]) - 1);
           const size = Number(split[3]);
           for (let i = 0; i * size < rest.length; i++) store.set(`${args(split[4])[0]}${String(i).padStart(3, '0')}`, rest.subarray(i * size, (i + 1) * size));
-          return { status: 200, body: { stdout: '', stderr: '', exit_code: 0 } };
-        }
-        const rm = /^rm -f -- (.*)$/.exec(script);
-        if (rm) {
-          for (const q of args(rm[1])) for (const k of [...store.keys()]) if (k === q || (rm[1].endsWith('*') && k.startsWith(q))) store.delete(k);
           return { status: 200, body: { stdout: '', stderr: '', exit_code: 0 } };
         }
         // The shell file layer reads files as base64.
@@ -651,15 +661,27 @@ describe('filesystem', () => {
     expect(store.size).toBe(0);
   });
 
-  it('with runAsRoot, joins the parts as root over a root-owned file', async () => {
-    joinDenied = true;
+  it('writes a large file over a root-owned one by renaming, without root', async () => {
+    rootOwned.add('/workspace/big.txt');
+    store.set('/workspace/big.txt', Buffer.from('old'));
     const content = large();
-    await expect((await provider().sandbox.create()).filesystem.writeFile('big.txt', content)).rejects.toThrow(/Permission denied/);
-    const sb = await provider({ runAsRoot: true }).sandbox.create();
+    const sb = await provider().sandbox.create();
     await sb.filesystem.writeFile('big.txt', content);
-    expect(execs().at(-1)!.body!.command![2]).toMatch(/^sudo -n sh -c /);
+    expect(execs().at(-1)!.body!.command![2]).toMatch(/^cat -- .* > '\/workspace\/\.csdk-[^']*joined' && mv -f -- /);
     expect(store.get('/workspace/big.txt')!.equals(Buffer.from(content))).toBe(true);
     expect([...store.keys()]).toEqual(['/workspace/big.txt']);
+  });
+
+  it('joins as root in a root-owned directory only with runAsRoot, and cleans up otherwise', async () => {
+    rootOwned.add('/workspace/rootdir');
+    const content = large();
+    await expect((await provider().sandbox.create()).filesystem.writeFile('rootdir/big.txt', content)).rejects.toThrow(/Permission denied/);
+    expect([...store.keys()]).toEqual([]);
+    const sb = await provider({ runAsRoot: true }).sandbox.create();
+    await sb.filesystem.writeFile('rootdir/big.txt', content);
+    expect(execs().at(-1)!.body!.command![2]).toMatch(/^sudo -n sh -c /);
+    expect(store.get('/workspace/rootdir/big.txt')!.equals(Buffer.from(content))).toBe(true);
+    expect([...store.keys()]).toEqual(['/workspace/rootdir/big.txt']);
   });
 
   it('with runAsRoot, takes a permission error from the file API to the root shell', async () => {

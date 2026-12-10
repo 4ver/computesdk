@@ -80,7 +80,7 @@ Without a size, a session uses the account default (1 vCPU / 2 GiB). `sizeClass`
 - **Root-owned files** - Files that root commands create are owned by root. With `runAsRoot`, file calls the API cannot complete on them go through sudo.
 - **Streaming** - `onStdout` and `onStderr` stream from the exec API.
 - **Processes** - `startProcess` runs the process in the session's shell and tracks it through ComputeSDK's shell process layer.
-- **Filesystem** - Relative paths resolve against `/workspace`. Paths under it use inis.run's file API, large files through its streaming endpoint, and files of 32 MiB or more as four parallel parts. Such a write is not atomic and briefly leaves hidden `.csdk-*` part files beside the target. Other paths, symlinks and directory listings go through the shell.
+- **Filesystem** - Relative paths resolve against `/workspace`. Paths under it use inis.run's file API, large files through its streaming endpoint, and files of 32 MiB or more as four parallel parts. Such a write briefly leaves hidden `.csdk-*` part files beside the target, then renames the joined file over it. Other paths, symlinks and directory listings go through the shell.
 - **Ports** - `getUrl({ port })` returns a public URL. With `public: false` the URL carries the session's ingress token instead.
 - **Pause** - `pause()` keeps memory and running processes; `resume()` or the next command picks up where they stopped.
 - **Snapshots** - `snapshot.create(id)` checkpoints memory and disk without stopping the session. `create({ snapshotId })` starts a new session from it, processes still running. Delete with `snapshot.delete(id)`.

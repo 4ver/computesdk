@@ -387,18 +387,22 @@ export async function writeFileStream(client: Client, sessionId: string, path: s
     await sessionScript(client, sessionId, `rm -f -- ${parts}`).catch(() => {});
     throw failed.reason;
   }
-  // A failed join keeps the parts, so the root retry below can still use them.
-  const join = `cat -- "$@" > "$0" && rm -f -- "$@"`;
+  // Join into a temp file beside the target, then rename it over the target:
+  // the rename works on a root-owned target in a sandbox-owned directory, and
+  // the target never holds a partial file. A failed join keeps the parts.
+  const joined = quote(`${prefix}joined`);
+  const script = `cat -- ${parts} > ${joined} && mv -f -- ${joined} ${quote(path)} && rm -f -- ${parts}`;
   try {
     try {
-      await sessionScript(client, sessionId, `cat -- ${parts} > ${quote(path)} && rm -f -- ${parts}`);
+      await sessionScript(client, sessionId, script);
     } catch (error) {
-      // A target that a runAsRoot command left root-owned: join it as root.
+      // A root-owned directory (from a runAsRoot command): join as root.
       if (!asRoot || !permissionDenied(error)) throw error;
-      await sessionScript(client, sessionId, `sudo -n sh -c ${quote(join)} ${quote(path)} ${parts}`);
+      await sessionScript(client, sessionId, `sudo -n sh -c ${quote(script)}`);
     }
   } catch (error) {
-    await sessionScript(client, sessionId, `rm -f -- ${parts}`).catch(() => {});
+    const cleanup = `rm -f -- ${parts} ${joined}`;
+    await sessionScript(client, sessionId, asRoot ? `sudo -n sh -c ${quote(cleanup)}` : cleanup).catch(() => {});
     throw error;
   }
 }
