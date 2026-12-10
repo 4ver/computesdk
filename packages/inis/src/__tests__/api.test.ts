@@ -3,15 +3,17 @@
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inis } from '../index';
 import { buildScript } from '../internal';
 
 interface Call { method: string; path: string; body?: Record<string, unknown> & { command?: string[]; name?: string; timeout_ms?: number }; auth?: string; idempotencyKey?: string }
 
 let calls: Call[];
-/** `raw` is sent as-is (for server-sent events); `delayMs` holds the answer back. */
-interface Reply { status: number; body?: unknown; raw?: string; contentType?: string; delayMs?: number }
+/** `raw` is sent as-is (for server-sent events); `delayMs` holds the answer back; `hold` never ends the response. */
+interface Reply { status: number; body?: unknown; raw?: string; contentType?: string; delayMs?: number; hold?: boolean }
+/** Responses sent with `hold`, and whether the client has closed each one. */
+let held: { closed: boolean }[] = [];
 let responder: (c: Call) => Reply;
 let server: http.Server;
 let baseUrl: string;
@@ -25,13 +27,21 @@ beforeAll(async () => {
     const r = responder(c);
     if (r.delayMs) await new Promise((resolve) => setTimeout(resolve, r.delayMs));
     res.writeHead(r.status, { 'content-type': r.contentType ?? 'application/json' });
+    if (r.hold) {
+      const entry = { closed: false };
+      held.push(entry);
+      res.on('close', () => { entry.closed = true; });
+      res.write(r.raw ?? '');
+      return;
+    }
     res.end(r.raw ?? (r.body === undefined ? '' : JSON.stringify(r.body)));
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 afterAll(async () => { await new Promise((resolve) => server.close(resolve)); });
-beforeEach(() => { calls = []; });
+beforeEach(() => { calls = []; held = []; });
+afterEach(() => { vi.useRealTimers(); });
 
 const live = { session_id: 's_1', state: 'live', created_at: '2026-12-01T00:00:00Z' };
 const provider = (extra: Record<string, unknown> = {}) => inis({ apiKey: 'test-key', baseUrl, ...extra });
@@ -192,6 +202,29 @@ describe('runCommand', () => {
     expect(calls.find((c) => c.path.endsWith('/exec'))!.body!.timeout_ms).toBe(30_000);
   });
 
+  it('treats a command timeout of 0 or less as the default', async () => {
+    sessionThenExec();
+    const sb = await provider().sandbox.create();
+    await sb.runCommand('x', { timeout: 0 });
+    await sb.runCommand('x', { timeout: -5 });
+    expect(calls.filter((c) => c.path.endsWith('/exec')).map((c) => c.body!.timeout_ms)).toEqual([30_000, 30_000]);
+  });
+
+  it('uses commandTimeoutMs from the config for commands without a timeout', async () => {
+    sessionThenExec();
+    const sb = await provider({ commandTimeoutMs: 120_000 }).sandbox.create();
+    await sb.runCommand('x');
+    await sb.runCommand('x', { timeout: 5000 });
+    expect(calls.filter((c) => c.path.endsWith('/exec')).map((c) => c.body!.timeout_ms)).toEqual([120_000, 5000]);
+  });
+
+  it('refuses a commandTimeoutMs outside 1ms to 1 hour before creating anything', async () => {
+    sessionThenExec();
+    await expect(provider({ commandTimeoutMs: 0 }).sandbox.create()).rejects.toThrow(/commandTimeoutMs/);
+    await expect(provider({ commandTimeoutMs: 3_600_001 }).sandbox.create()).rejects.toThrow(/commandTimeoutMs/);
+    expect(calls).toHaveLength(0);
+  });
+
   it('reports a timed-out command as exit code 124', async () => {
     sessionThenExec({ stdout: '', stderr: '', exit_code: -1, timed_out: true });
     const sb = await provider().sandbox.create();
@@ -237,6 +270,39 @@ describe('streamCommand', () => {
     sessionThenStream(sse([['stdout', b64('partial')], ['exit', '{}']]));
     const sb = await provider().sandbox.create();
     expect((await sb.runCommand('x', { onStdout: () => {} })).exitCode).toBe(-1);
+  });
+
+  it('gives up on a stream that never exits, and closes its request', async () => {
+    responder = (c) => {
+      if (c.method === 'POST' && c.path === '/v1/sessions') return { status: 200, body: live };
+      if (c.path === '/v1/sessions/s_1/exec?stream=true') {
+        return { status: 200, raw: sse([['stdout', b64('started\n')]]), contentType: 'text/event-stream', hold: true };
+      }
+      return { status: 200, body: live };
+    };
+    const sb = await provider().sandbox.create();
+    const realSetTimeout = globalThis.setTimeout;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const out: string[] = [];
+    const result = sb.runCommand('sleep infinity', { timeout: 1000, onStdout: (d) => out.push(d) });
+    const settled = result.then(() => 'resolved', (e: Error) => e.message);
+    // Let real I/O through; fake time moves 1ms a step, so undici's own timers still run.
+    for (let i = 0; i < 300 && out.length === 0; i++) {
+      await new Promise((r) => realSetTimeout(r, 10));
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(out).toEqual(['started\n']);
+    await vi.advanceTimersByTimeAsync(1000 + 30_000);
+    vi.useRealTimers();
+    expect(await settled).toMatch(/no exit status 31000ms/);
+    await vi.waitFor(() => expect(held[0]?.closed).toBe(true), { timeout: 2000 });
+  });
+
+  it('treats a timeout of 0 or less as the default', async () => {
+    sessionThenStream(sse([['exit', '{"exit_code":0}']]));
+    const sb = await provider().sandbox.create();
+    await sb.runCommand('x', { onStdout: () => {}, timeout: -1 });
+    expect(calls.find((c) => c.path.includes('/exec'))!.body!.timeout_ms).toBe(30_000);
   });
 
   it('reports a timed-out stream as exit code 124', async () => {

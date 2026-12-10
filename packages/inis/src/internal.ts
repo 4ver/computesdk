@@ -33,13 +33,114 @@ export interface InisConfig {
    * `create({ egress })` is its egress router, which is a separate thing.
    */
   egressPolicy?: EgressPolicy;
+  /** Timeout in ms for a command run without one (default 30000, at most 3600000). */
+  commandTimeoutMs?: number;
 }
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 /** inis.run's own default for a command with no `timeout_ms`. */
 export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+/** Longest `timeout_ms` the exec API accepts. */
+export const MAX_COMMAND_TIMEOUT_MS = 60 * 60 * 1000;
 /** Headroom over a command's own timeout, so the HTTP request outlives it. */
 export const REQUEST_TIMEOUT_MARGIN_MS = 30_000;
+
+/** The default command timeout from the config, checked against what the API accepts. */
+export function commandTimeoutOf(config: InisConfig): number {
+  const ms = config.commandTimeoutMs;
+  if (ms === undefined) return DEFAULT_COMMAND_TIMEOUT_MS;
+  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_COMMAND_TIMEOUT_MS) {
+    throw new Error(`commandTimeoutMs must be between 1 and ${MAX_COMMAND_TIMEOUT_MS} (got ${ms}).`);
+  }
+  return ms;
+}
+
+/** A command's timeout: its own when positive, otherwise the default, so the client and the platform agree on it. */
+export function timeoutOf(timeout: number | undefined, fallback: number): number {
+  return timeout !== undefined && timeout > 0 ? timeout : fallback;
+}
+
+/** One event from the exec API's server-sent event stream. */
+export type ExecEvent =
+  | { stream: 'stdout' | 'stderr'; data: string }
+  | { stream: 'exit'; exitCode?: number; timedOut?: boolean }
+  | { stream: 'error'; data: string };
+
+/**
+ * POST /v1/sessions/{id}/exec?stream=true, read as server-sent events.
+ * `Session.execStream` takes no abort signal, so its request cannot be closed
+ * while a read is pending; this one stops when `signal` aborts.
+ */
+export async function* execEvents(
+  client: Client,
+  sessionId: string,
+  script: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+): AsyncGenerator<ExecEvent> {
+  const resp = await fetch(`${client.baseUrl}/v1/sessions/${sessionId}/exec?stream=true`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${client.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ command: ['bash', '-lc', script], timeout_ms: timeoutMs }),
+    signal,
+  });
+  if (!resp.ok || !resp.body) {
+    const text = await resp.text();
+    let error: string | undefined;
+    let code: string | undefined;
+    try {
+      const body = JSON.parse(text) as { error?: unknown; code?: unknown };
+      if (typeof body.error === 'string') error = body.error;
+      if (typeof body.code === 'string') code = body.code;
+    } catch { /* not JSON */ }
+    throw new InisError(`${resp.status}: ${error || text || `HTTP ${resp.status}`}`, { status: resp.status, code: code ?? 'error' });
+  }
+  const reader = resp.body.getReader();
+  const lines = new TextDecoder();
+  // Output arrives base64-encoded; one decoder per stream keeps a character split across chunks whole.
+  const out = { stdout: new TextDecoder(), stderr: new TextDecoder() };
+  let buf = '';
+  let event = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      buf += lines.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        if (line.startsWith('event:')) {
+          event = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          const raw = line.slice(5).trim();
+          if ((event === 'stdout' || event === 'stderr') && raw) {
+            const data = out[event].decode(Buffer.from(raw, 'base64'), { stream: true });
+            if (data) yield { stream: event, data };
+          } else if (event === 'exit') {
+            for (const stream of ['stdout', 'stderr'] as const) {
+              const data = out[stream].decode();
+              if (data) yield { stream, data };
+            }
+            let parsed: { exit_code?: unknown; timed_out?: unknown } = {};
+            try { parsed = raw ? JSON.parse(raw) : {}; } catch { /* treated as no exit code */ }
+            yield {
+              stream: 'exit',
+              exitCode: typeof parsed.exit_code === 'number' ? parsed.exit_code : undefined,
+              timedOut: parsed.timed_out === true,
+            };
+            return;
+          } else if (event === 'error') {
+            yield { stream: 'error', data: raw };
+            return;
+          }
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -56,6 +157,7 @@ export function env(name: string): string | undefined {
 }
 
 export function clientOf(config: InisConfig, timeoutMs?: number): Client {
+  commandTimeoutOf(config); // fail on a bad setting before anything is created
   const token = config.apiKey || env('INIS_API_KEY');
   if (!token) {
     throw new Error(

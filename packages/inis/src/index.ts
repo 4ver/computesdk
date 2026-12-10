@@ -26,11 +26,13 @@ import {
   clientOf,
   createOptionsOf,
   decode,
-  DEFAULT_COMMAND_TIMEOUT_MS,
   fail,
   inWorkspace,
   message,
+  commandTimeoutOf,
+  execEvents,
   REQUEST_TIMEOUT_MARGIN_MS,
+  timeoutOf,
   statusOf,
   waitUntilReady,
 } from './internal';
@@ -43,6 +45,8 @@ export interface InisInstance {
   session: Session;
   client: Client;
   info?: SessionInfo;
+  /** Timeout for a command run without one (`InisConfig.commandTimeoutMs`). */
+  commandTimeoutMs: number;
 }
 
 /** A checkpoint: a retained save-point of a live session, memory included. */
@@ -102,14 +106,14 @@ function handleFor(instance: InisInstance, timeout: number): Session {
 }
 
 /**
- * The platform stops a command after `timeout` (30s when unset, its own
- * default), and the HTTP request is held open past that, so the client never
- * gives up on a command that is still running.
+ * The platform stops a command after `timeout` (`commandTimeoutMs` when
+ * unset or not positive), and the HTTP request is held open past that, so the
+ * client never gives up on a command that is still running.
  */
 async function runCommand(instance: InisInstance, command: string, options?: RunCommandOptions): Promise<CommandResult> {
   const started = Date.now();
   const script = buildScript(command, options);
-  const timeout = options?.timeout ?? DEFAULT_COMMAND_TIMEOUT_MS;
+  const timeout = timeoutOf(options?.timeout, instance.commandTimeoutMs);
   try {
     const result = await handleFor(instance, timeout).exec(script, { timeoutMs: timeout });
     return {
@@ -128,24 +132,18 @@ async function streamCommand(instance: InisInstance, command: string, options: R
   if (options.background) return runCommand(instance, command, options);
   const started = Date.now();
   const script = buildScript(command, options);
-  const timeout = options.timeout ?? DEFAULT_COMMAND_TIMEOUT_MS;
+  const timeout = timeoutOf(options.timeout, instance.commandTimeoutMs);
+  const limit = timeout + REQUEST_TIMEOUT_MARGIN_MS;
   let stdout = '';
   let stderr = '';
-  // execStream has no HTTP timeout of its own, so give up a margin after the
-  // platform should have ended the command rather than wait forever.
-  const events = instance.session.execStream(script, { timeoutMs: timeout })[Symbol.asyncIterator]();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`no exit status ${timeout + REQUEST_TIMEOUT_MARGIN_MS}ms after the command started`)),
-      timeout + REQUEST_TIMEOUT_MARGIN_MS,
-    );
-  });
+  // The stream has no HTTP timeout of its own. Give up a margin after the
+  // platform should have ended the command, and abort the request, which
+  // closes the connection (the server then kills the command).
+  const controller = new AbortController();
+  let expired = false;
+  const timer = setTimeout(() => { expired = true; controller.abort(); }, limit);
   try {
-    for (;;) {
-      const next = await Promise.race([events.next(), expired]);
-      if (next.done) break;
-      const event = next.value;
+    for await (const event of execEvents(instance.client, instance.session.sessionId, script, timeout, controller.signal)) {
       if (event.stream === 'stdout') {
         stdout += event.data;
         options.onStdout?.(event.data);
@@ -156,16 +154,16 @@ async function streamCommand(instance: InisInstance, command: string, options: R
         // An exit with no code is not a success.
         const exitCode = event.timedOut ? 124 : event.exitCode ?? -1;
         return { stdout, stderr, exitCode, durationMs: Date.now() - started };
-      } else if (event.stream === 'error') {
+      } else {
         throw new Error(event.data);
       }
     }
   } catch (error) {
-    // Closing the stream makes the server kill the command.
-    void events.return?.(undefined)?.catch(() => {});
+    if (expired) throw new Error(`inis.run command failed: no exit status ${limit}ms after it started`);
     fail('inis.run command failed', error);
   } finally {
     clearTimeout(timer);
+    controller.abort();
   }
   throw new Error('inis.run command stream ended without an exit status');
 }
@@ -176,8 +174,9 @@ function mayHaveCreated(error: unknown): boolean {
   return status === undefined || status >= 500;
 }
 
-function wrap(client: Client, session: Session, info?: SessionInfo) {
-  return { instance: { session, client, info } as InisInstance, instanceId: session.sessionId };
+function wrap(config: InisConfig, client: Client, session: Session, info?: SessionInfo) {
+  const instance: InisInstance = { session, client, info, commandTimeoutMs: commandTimeoutOf(config) };
+  return { instance, instanceId: session.sessionId };
 }
 
 function snapshotOf(checkpoint: CheckpointInfo): InisSnapshot {
@@ -264,7 +263,7 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
             fail('Failed to create inis.run session', error);
           }
           try {
-            return wrap(client, session, await waitUntilReady(session));
+            return wrap(config, client, session, await waitUntilReady(session));
           } catch (error) {
             await session.destroy().catch(() => {});
             fail('Failed to create inis.run session', error);
@@ -278,7 +277,7 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
         const native = createOptionsOf(config, options);
         const createOptions = { ...native, idempotencyKey: native.idempotencyKey ?? `csdk-${randomUUID()}` };
         try {
-          return wrap(client, await client.sessions.create(createOptions));
+          return wrap(config, client, await client.sessions.create(createOptions));
         } catch (error) {
           if (mayHaveCreated(error)) {
             await client.sessions.create({ ...createOptions, wait: false })
@@ -293,7 +292,7 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
         const client = clientOf(config);
         try {
           const info = await client.sessions.get(sessionId);
-          return isActive(info.state) ? wrap(client, client.sessions.attach(sessionId), info) : null;
+          return isActive(info.state) ? wrap(config, client, client.sessions.attach(sessionId), info) : null;
         } catch (error) {
           if (statusOf(error) === 404) return null;
           fail(`Failed to get inis.run session ${sessionId}`, error);
@@ -307,7 +306,7 @@ const createInisProvider = defineProvider<InisInstance, InisConfig, InisTemplate
         do {
           const page = await client.sessions.list({ cursor, limit: 100 });
           for (const info of page.sessions) {
-            if (isActive(info.state)) out.push(wrap(client, client.sessions.attach(info.sessionId), info));
+            if (isActive(info.state)) out.push(wrap(config, client, client.sessions.attach(info.sessionId), info));
           }
           cursor = page.nextCursor;
         } while (cursor);
