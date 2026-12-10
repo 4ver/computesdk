@@ -1,8 +1,7 @@
 ---
 description: >-
-  inis.run provider for ComputeSDK - Firecracker microVM sandboxes in the EU
-  with native command streaming, files, preview URLs, pause with memory kept,
-  checkpoints and templates.
+  Set up the inis.run provider for ComputeSDK. Isolated Linux VMs in the EU that
+  start in under a second.
 layout:
   width: default
   title:
@@ -25,7 +24,9 @@ layout:
 
 # inis.run
 
-[inis.run](https://inis.run) provider for ComputeSDK. An inis.run session is a Firecracker microVM with its own kernel, live in under a second. The default template, `base`, is Debian 13 with Node.js and Python, and commands run as the user `sandbox`, who has sudo, in `/workspace`. Sessions pause with their memory kept, and a checkpoint starts any number of copies of a running session.
+[inis.run](https://inis.run) provider for ComputeSDK. Run untrusted or AI-generated code in isolated Linux VMs hosted in the EU. Sessions start in under a second, with persistent sessions when you need them.
+
+The default `base` template is Debian 13 with Node.js and Python. Commands run in `/workspace` as the `sandbox` user (with sudo).
 
 ## Installation & Setup
 
@@ -78,11 +79,11 @@ interface InisConfig {
 }
 ```
 
-`create()` takes `templateId` (an official template such as `python-3.13` or `node-24`, or one of yours), `snapshotId` (a checkpoint), `envs`, `name`, `metadata` (kept as labels), `timeout` (the session's lifetime, at most 24 hours), `volumes` (one volume, as `/workspace`) and a size: `sizeClass`, or the native `vcpus` and `memMb`. Other `@inis-run/sdk` create options, such as `idleTimeoutMs`, `egress` or `diskGb`, pass through.
+`create()` accepts `templateId` (an official template like `python-3.13` or `node-24`, or your own), `snapshotId`, `envs`, `name`, `metadata` (stored as labels), `timeout` (up to 24 hours), and `volumes` (one volume mounted as `/workspace`). Set size with `sizeClass`, or pass native `vcpus` and `memMb`. Other `@inis-run/sdk` options (`idleTimeoutMs`, `egress`, `diskGb`) pass through.
 
 ## Standard sizes
 
-Without a size, a session gets the account's default (1 vCPU / 2 GiB). `sizeClass` asks for an exact shape:
+Without a size, a session uses the account default (1 vCPU / 2 GiB). `sizeClass` maps to exact VM sizes:
 
 | `sizeClass` | Shape |
 | --- | --- |
@@ -92,18 +93,18 @@ Without a size, a session gets the account's default (1 vCPU / 2 GiB). `sizeClas
 | `lg` | 4 vCPU / 8192 MiB |
 | `xl` | 8 vCPU / 16384 MiB |
 
-`2xl` and `3xl` are unsupported. A session from a checkpoint keeps its source's size, so `sizeClass` cannot be passed with `snapshotId`.
+`2xl` and `3xl` are unsupported. Sessions started from a checkpoint keep the source size, so `sizeClass` cannot be combined with `snapshotId`.
 
 ## Commands, files and ports
 
-- **Commands** - `runCommand` runs in a bash login shell and takes `cwd`, `env`, `timeout` and `background`. A command stopped by its timeout reports exit code 124.
-- **Live output** - with `onStdout`/`onStderr`, output arrives from inis.run's streamed exec as the command writes it.
+- **Commands** - `runCommand` runs in a bash login shell and supports `cwd`, `env`, `timeout`, and `background`. Timed-out commands exit with code 124.
+- **Streaming** - `onStdout` and `onStderr` stream output directly from inis.run's exec API.
 - **Processes** - `startProcess` uses ComputeSDK's shell process runtime.
-- **Filesystem** - files under `/workspace` go through inis.run's file API. Other paths, and directory listings, go through the shell.
-- **Ports** - `getUrl({ port })` returns a public `https://<port>-<id>.<region>.inis.run` URL. `getUrl({ port, public: false })` returns one that needs the session's ingress token.
-- **Pause and resume** - `pause()` keeps memory and processes, and `resume()` continues where it was. A paused session also wakes on the next command.
-- **Snapshots** - `snapshot.create(id)` takes a checkpoint, memory and disk, while the session keeps running. `create({ snapshotId })` starts a new session from it, with running processes continuing, and one checkpoint starts any number of them. A checkpoint outlives the session it came from and is kept until `snapshot.delete(id)`.
-- **Templates** - `template.create({ name, instanceId })` saves a session as a template, and `template.create({ name, image })` imports a public OCI image (the build is queued; the template is ready when its `status` is `ready`). `create({ templateId })` starts a session from it. `template.list()` returns your templates and the official ones, and `template.delete(id)` deletes one of yours.
+- **Filesystem** - Files under `/workspace` use inis.run's file API. Other paths and directory listings run over the shell.
+- **Ports** - `getUrl({ port })` returns a public `https://<port>-<id>.<region>.inis.run` URL. Pass `public: false` for a URL gated by the session's ingress token.
+- **Pause and resume** - `pause()` preserves memory and running processes; `resume()` picks up where they left off. Paused sessions also wake on the next command.
+- **Snapshots** - `snapshot.create(id)` checkpoints memory and disk without stopping the session. `create({ snapshotId })` boots a new session from that checkpoint with processes still running. One checkpoint can start multiple sessions and stays around until `snapshot.delete(id)`.
+- **Templates** - `template.create({ name, instanceId })` saves a session as a template; `template.create({ name, image })` imports a public OCI image (queued until `status` is `ready`). Boot from it with `create({ templateId })`, list yours and official ones with `template.list()`, and remove yours with `template.delete(id)`.
 
 ```typescript
 // Set one session up, keep it as a template, and start others from it
@@ -118,14 +119,14 @@ const copy = await compute.instances.create({ snapshotId: snapshot.id });
 
 ## Limitations
 
-- **Command timeout** - a command without a `timeout` is stopped after 30 seconds. Pass `timeout` (up to 1 hour) for longer ones.
-- **Lifetime** - a session runs until it is destroyed. `timeout` on create sets a lifetime of up to 24 hours. A session that stays live for 24 hours is paused and resumed once, which takes a few seconds.
-- **Concurrency** - an account runs 10 live sessions at once by default. A create over the cap fails with `account_concurrency_exceeded`.
-- **Sized sessions** - sessions created with `sizeClass` (or native `vcpus`/`memMb`) share an account cap on awake vCPU and memory: 8 vCPU / 16 GiB on a funded account by default.
-- **Snapshots** - `snapshot.list` needs `{ instanceId }`: inis.run lists checkpoints per session.
-- **Volumes** - a volume replaces `/workspace` rather than mounting elsewhere, and volumes are created through `@inis-run/sdk` (`client.volumes.create`), so the provider has no `volume` namespace.
-- **Images** - `create({ image })` is refused: import the image as a template first.
-- **Region** - sessions run in the EU. `regionClass` names US areas, so with `regionMode: 'only'` a create fails before it starts.
+- **Command timeout** - Commands time out after 30 seconds by default. Pass `timeout` (up to 1 hour) for longer runs.
+- **Lifetime** - Sessions run until destroyed, or up to 24 hours when `timeout` is set on `create()`. A session kept awake for 24 hours does a brief pause/resume cycle (a few seconds).
+- **Concurrency** - Accounts default to 10 live sessions at once. Exceeding the cap fails with `account_concurrency_exceeded`.
+- **Sized sessions** - Sessions created with `sizeClass` (or `vcpus`/`memMb`) share an awake resource cap (default 8 vCPU / 16 GiB on a funded account).
+- **Snapshots** - `snapshot.list` requires `{ instanceId }`, because inis.run lists checkpoints per session.
+- **Volumes** - A volume replaces `/workspace` rather than mounting at an arbitrary path. Create volumes via `@inis-run/sdk` (`client.volumes.create`); this provider has no `volume` namespace.
+- **Images** - `create({ image })` is not supported. Import the image as a template first.
+- **Region** - Sessions run in the EU. Because `regionClass` targets US regions, passing `regionMode: 'only'` fails at create time.
 
 ## Billing
 

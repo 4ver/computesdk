@@ -49,7 +49,7 @@ Install provider packages and pass instances into `compute.setConfig`:
 | **Groundbox** | `GROUNDBOX_API_KEY` | Firecracker VM sandboxes with command streaming, files, preview URLs, pause and resume, snapshots, templates and volumes |
 | **Heaven** | `HEAVEN_API_KEY`, `HEAVEN_POOL` | Persistent Linux VMs with root access, command streaming, file transfer, HTTPS ports, snapshots and pause with memory kept |
 | **HopX** | `HOPX_API_KEY` | Fast ephemeral sandboxes |
-| **inis.run** | `INIS_API_KEY` | Firecracker microVM sandboxes in the EU with command streaming, files, preview URLs, pause with memory kept, checkpoints and templates |
+| **inis.run** | `INIS_API_KEY` | EU code execution, isolated Linux VMs |
 | **InstaBox** | `INSTABOX_API_KEY` | Firecracker Linux machines with pause/resume, disk snapshots, and public or private port URLs |
 | **Isorun** | `ISORUN_API_KEY` | Code execution with snapshot support |
 | **kosa8** | `KOSA8_API_KEY` | Sandboxes that each run in their own microVM with its own kernel, per-second billing, sleep and wake |
@@ -359,7 +359,7 @@ See individual provider READMEs for details:
 - **[@computesdk/groundbox](./packages/groundbox)** - Firecracker VM sandboxes with command streaming, files, preview URLs, pause and resume, snapshots, templates and volumes
 - **[@computesdk/heaven](./packages/heaven)** - Persistent Linux VMs with root access, command streaming, file transfer, HTTPS ports and pause with memory kept
 - **[@computesdk/hopx](./packages/hopx)** - Fast ephemeral sandboxes
-- **[@computesdk/inis](./packages/inis)** - Firecracker microVM sandboxes in the EU with command streaming, files, preview URLs, pause with memory kept, checkpoints and templates
+- **[@computesdk/inis](./packages/inis)** - Isolated Linux VMs in the EU that start in under a second
 - **[@computesdk/instabox](./packages/instabox)** - Firecracker Linux machines with pause/resume, disk snapshots, and public or private port URLs
 - **[@computesdk/isorun](./packages/isorun)** - Code execution with snapshot support
 - **[@computesdk/kosa8](./packages/kosa8)** - Sandboxes that each run in their own microVM with its own kernel, with sleep and wake
