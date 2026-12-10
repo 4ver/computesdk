@@ -44,4 +44,15 @@ describe.skipIf(!process.env.INIS_API_KEY)('inis runAsRoot (live)', () => {
       await sandbox.destroy();
     }
   }, 180_000);
+
+  it('without runAsRoot, fails a large write into a root-owned directory and leaves no parts', async () => {
+    const sandbox = await inis({}).sandbox.create();
+    try {
+      await sandbox.runCommand('sudo -n mkdir /workspace/rootdir');
+      await expect(sandbox.filesystem.writeFile('rootdir/big.txt', 'z'.repeat(33 * 1024 * 1024))).rejects.toThrow(/Permission denied/);
+      expect((await sandbox.runCommand('sudo -n ls -A /workspace/rootdir | wc -l')).stdout).toBe('0\n');
+    } finally {
+      await sandbox.destroy();
+    }
+  }, 180_000);
 });

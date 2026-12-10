@@ -507,7 +507,7 @@ describe('filesystem', () => {
         }
         const cleanupScript = resolved && /^; rm -f -- (.*) "\$j"$/.exec(resolved[3]);
         if (resolved && cleanupScript) {
-          for (const q of args(cleanupScript[1])) store.delete(q);
+          for (const q of args(cleanupScript[1])) if (canCreate(q)) store.delete(q);
           return ok;
         }
         const directJoin = /^cat -- (.*) > ('[^']*') && rm -f -- (.*)$/.exec(inner);
@@ -520,7 +520,8 @@ describe('filesystem', () => {
         }
         const rmScript = /^rm -f -- (.*)$/.exec(inner);
         if (rmScript) {
-          for (const q of args(rmScript[1])) for (const k of [...store.keys()]) if (k === q || (rmScript[1].endsWith('*') && k.startsWith(q))) store.delete(k);
+          // The sandbox user cannot remove files from a root-owned directory.
+          for (const q of args(rmScript[1])) for (const k of [...store.keys()]) if ((k === q || (rmScript[1].endsWith('*') && k.startsWith(q))) && canCreate(k)) store.delete(k);
           return ok;
         }
         const split = /^tail -c \+(\d+) -- ('[^']*') \| split -b (\d+) -d -a 3 - ('[^']*')$/.exec(script);
@@ -547,6 +548,11 @@ describe('filesystem', () => {
       if (url.pathname.endsWith('/files/stream') && c.method === 'GET') {
         const file = store.get(path);
         return file ? { status: 200, raw: file, contentType: 'application/octet-stream' } : { status: 404, body: { error: 'no such file', code: 'not_found' } };
+      }
+      if (c.method === 'DELETE') {
+        // The file API runs as root: it removes anything.
+        store.delete(path);
+        return { status: 200, body: { ok: true } };
       }
       if (c.method === 'PUT') {
         if (c.rawBody.length > 8392704) return { status: 400, body: { error: 'request body exceeds 8392704 bytes', code: 'payload_too_large' } };
@@ -653,7 +659,7 @@ describe('filesystem', () => {
     streamSha = 'not-the-hash';
     const sb = await provider().sandbox.create();
     await expect(sb.filesystem.writeFile('big.txt', large())).rejects.toThrow(/part \d of 4.*did not arrive intact/);
-    expect(execs().at(-1)!.body!.command![2]).toMatch(/^rm -f -- /);
+    expect(calls.filter((c) => c.method === 'DELETE' && decodeURIComponent(c.path).includes('/workspace/.csdk-'))).toHaveLength(4);
     expect(store.size).toBe(0);
   });
 
@@ -672,7 +678,7 @@ describe('filesystem', () => {
     };
     await expect(sb.filesystem.writeFile('big.txt', large())).rejects.toThrow(/disk on fire/);
     await new Promise((resolve) => setTimeout(resolve, 400));
-    expect(execs().at(-1)!.body!.command![2]).toMatch(/^rm -f -- /);
+    expect(calls.filter((c) => c.method === 'DELETE' && decodeURIComponent(c.path).includes('/workspace/.csdk-'))).toHaveLength(4);
     expect(store.size).toBe(0);
   });
 
@@ -710,6 +716,8 @@ describe('filesystem', () => {
     rootOwned.add('/workspace/rootdir');
     const content = large();
     await expect((await provider().sandbox.create()).filesystem.writeFile('rootdir/big.txt', content)).rejects.toThrow(/Permission denied/);
+    // The parts landed (the file API writes as root) and are removed through it.
+    expect(calls.filter((c) => c.method === 'DELETE' && decodeURIComponent(c.path).includes('/workspace/rootdir/.csdk-'))).toHaveLength(4);
     expect([...store.keys()]).toEqual([]);
     const sb = await provider({ runAsRoot: true }).sandbox.create();
     await sb.filesystem.writeFile('rootdir/big.txt', content);

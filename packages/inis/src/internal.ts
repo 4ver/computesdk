@@ -372,6 +372,16 @@ export function permissionDenied(error: unknown): boolean {
   return /permission denied|EACCES|EPERM|operation not permitted/i.test(message(error));
 }
 
+/**
+ * Removes part files through the file API, which can delete them where the
+ * sandbox user cannot: the API writes parts even into a directory only root
+ * can write, where the sandbox user's join then fails.
+ */
+async function removeParts(client: Client, sessionId: string, names: string[]): Promise<void> {
+  const session = client.sessions.attach(sessionId);
+  await Promise.allSettled(names.map((name) => session.remove(name)));
+}
+
 export async function writeFileStream(client: Client, sessionId: string, path: string, content: string, asRoot = false): Promise<void> {
   const bytes = Buffer.from(content, 'utf8');
   if (bytes.length < PARALLEL_MIN_BYTES) return putStream(client, sessionId, path, bytes);
@@ -384,7 +394,7 @@ export async function writeFileStream(client: Client, sessionId: string, path: s
     putStream(client, sessionId, name, bytes.subarray(i * partBytes, (i + 1) * partBytes), `${path} (part ${i + 1} of ${names.length})`)));
   const failed = uploads.find((u): u is PromiseRejectedResult => u.status === 'rejected');
   if (failed) {
-    await sessionScript(client, sessionId, `rm -f -- ${parts}`).catch(() => {});
+    await removeParts(client, sessionId, names);
     throw failed.reason;
   }
   // Join into a temp file beside the target, then rename it over the target:
@@ -403,8 +413,11 @@ export async function writeFileStream(client: Client, sessionId: string, path: s
       await sessionScript(client, sessionId, `sudo -n sh -c ${quote(script)}`);
     }
   } catch (error) {
-    const cleanup = `${resolve}; rm -f -- ${parts} "$j"`;
-    await sessionScript(client, sessionId, asRoot ? `sudo -n sh -c ${quote(cleanup)}` : cleanup).catch(() => {});
+    const cleanup = `${resolve}; rm -f -- "$j"`;
+    await Promise.all([
+      removeParts(client, sessionId, names),
+      sessionScript(client, sessionId, asRoot ? `sudo -n sh -c ${quote(cleanup)}` : cleanup).catch(() => {}),
+    ]);
     throw error;
   }
 }
